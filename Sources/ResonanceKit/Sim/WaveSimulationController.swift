@@ -128,6 +128,7 @@ enum AcousticWaveSimulationSource {
             } else {
                 float e = sqrt(max(bilinear(energy, g), 0.0)) * d.energyGain;
                 e = clamp(e, 0.0, 1.0);
+                e = e * e;                                  // energy scale: nodes read dark, antinodes hot
                 float3 blue = srgb2lin(float3(0.10, 0.25, 0.95));
                 float3 cyan = srgb2lin(float3(0.05, 0.85, 1.0));
                 float3 amber = srgb2lin(float3(1.0, 0.70, 0.10));
@@ -223,8 +224,8 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
     /// Brightness multiplier on top of the automatic gain.
     public var brightness: Float = 1
     public private(set) var gridSize: Int
-    private var autoGain: Float = 20
-    private var autoEnergyGain: Float = 20
+    private var autoGain: Float = 2
+    private var autoEnergyGain: Float = 4
     private let lambda2: Float = 0.45
 
     /// Seconds of simulated time per second of wall-clock time at 60 fps.
@@ -289,6 +290,8 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         zero(energy, components: 1)
         stepCount = 0
         rotation = 0
+        autoGain = 20
+        autoEnergyGain = 20
     }
 
     private func rebuildMaterials() {
@@ -331,13 +334,15 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         switch excitation {
         case .tone(let f):
             let ramp = min(1, t / 0.03)
-            return Float(0.25 * ramp * sin(2 * Double.pi * f * t))
+            return Float(0.02 * ramp * sin(2 * Double.pi * f * t))
         case .pulses:
-            let period = 0.45
+            let period = 0.6
             let local = t.truncatingRemainder(dividingBy: period) - 0.01
-            let f0 = 140.0
+            let f0 = 320.0
             let a = Double.pi * f0 * local
-            return Float(1.2 * (1 - 2 * a * a) * exp(-a * a))
+            // Derivative of a Ricker wavelet: the source enters the wave equation as a force, so a
+            // zero-mean, zero-first-moment signal avoids a static pressure offset building up.
+            return Float(0.6 * -2 * a * (3 - 2 * a * a) * exp(-a * a))
         }
     }
 
@@ -358,38 +363,58 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    /// Encodes `count` FDTD steps into the command buffer.
+    func encodeSteps(_ count: Int, into cmd: MTLCommandBuffer) {
+        guard let enc = cmd.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(stepPipeline)
+        enc.setTexture(material, index: 3)
+        enc.setTexture(energy, index: 4)
+        let s0 = grid.cell(for: scene.speakers.first ?? SIMD2(0.5, 0.5))
+        let s1 = grid.cell(for: scene.speakers.count > 1 ? scene.speakers[1] : (scene.speakers.first ?? SIMD2(0.5, 0.5)))
+        let tg = MTLSize(width: 16, height: 16, depth: 1)
+        let size = MTLSize(width: gridSize, height: gridSize, depth: 1)
+        for _ in 0..<count {
+            var p = SimParams()
+            p.width = Int32(gridSize); p.height = Int32(gridSize)
+            p.lambda2 = lambda2
+            p.energyDecay = 0.9995
+            p.src0 = SIMD2(Float(s0.x), Float(s0.y))
+            p.src1 = SIMD2(Float(s1.x), Float(s1.y))
+            p.srcAmp = sourceAmplitude(step: stepCount)
+            p.dt = Float(dt)
+            let prev = pressure[rotation % 3], cur = pressure[(rotation + 1) % 3], next = pressure[(rotation + 2) % 3]
+            enc.setTexture(prev, index: 0)
+            enc.setTexture(cur, index: 1)
+            enc.setTexture(next, index: 2)
+            enc.setBytes(&p, length: MemoryLayout<SimParams>.stride, index: 0)
+            enc.dispatchThreads(size, threadsPerThreadgroup: tg)
+            rotation = (rotation + 1) % 3
+            stepCount += 1
+        }
+        enc.endEncoding()
+    }
+
+    /// Runs steps synchronously and reports the pressure range (used by tests and diagnostics).
+    public func runForTesting(steps: Int) -> (maxAbs: Float, hasNaN: Bool) {
+        guard let cmd = queue.makeCommandBuffer() else { return (0, false) }
+        encodeSteps(steps, into: cmd)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        let n = gridSize
+        var a = [Float](repeating: 0, count: n * n)
+        let t = pressure[(rotation + 1) % 3]
+        a.withUnsafeMutableBytes { t.getBytes($0.baseAddress!, bytesPerRow: n * 4, from: MTLRegionMake2D(0, 0, n, n), mipmapLevel: 0) }
+        var m: Float = 0
+        var nan = false
+        for v in a { if v.isNaN { nan = true } else { m = max(m, abs(v)) } }
+        return (m, nan)
+    }
+
     public func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer() else { return }
 
-        if !isPaused, let enc = cmd.makeComputeCommandEncoder() {
-            enc.setComputePipelineState(stepPipeline)
-            enc.setTexture(material, index: 3)
-            enc.setTexture(energy, index: 4)
-            let s0 = grid.cell(for: scene.speakers.first ?? SIMD2(0.5, 0.5))
-            let s1 = grid.cell(for: scene.speakers.count > 1 ? scene.speakers[1] : (scene.speakers.first ?? SIMD2(0.5, 0.5)))
-            let tg = MTLSize(width: 16, height: 16, depth: 1)
-            let size = MTLSize(width: gridSize, height: gridSize, depth: 1)
-            for _ in 0..<stepsPerFrame {
-                var p = SimParams()
-                p.width = Int32(gridSize); p.height = Int32(gridSize)
-                p.lambda2 = lambda2
-                p.energyDecay = 0.9995
-                p.src0 = SIMD2(Float(s0.x), Float(s0.y))
-                p.src1 = SIMD2(Float(s1.x), Float(s1.y))
-                p.srcAmp = sourceAmplitude(step: stepCount)
-                p.dt = Float(dt)
-                let prev = pressure[rotation % 3], cur = pressure[(rotation + 1) % 3], next = pressure[(rotation + 2) % 3]
-                enc.setTexture(prev, index: 0)
-                enc.setTexture(cur, index: 1)
-                enc.setTexture(next, index: 2)
-                enc.setBytes(&p, length: MemoryLayout<SimParams>.stride, index: 0)
-                enc.dispatchThreads(size, threadsPerThreadgroup: tg)
-                rotation = (rotation + 1) % 3
-                stepCount += 1
-            }
-            enc.endEncoding()
-        }
+        if !isPaused { encodeSteps(stepsPerFrame, into: cmd) }
 
         let current = pressure[(rotation + 1) % 3]
         pass.colorAttachments[0].loadAction = .clear
@@ -414,29 +439,37 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         }
         cmd.present(drawable)
         frameCount += 1
-        if device.hasUnifiedMemory && frameCount % 20 == 0 {
+        if device.hasUnifiedMemory && frameCount % 5 == 0 {
             let pressureTexture = current, energyTexture = energy!
-            cmd.addCompletedHandler { [weak self] _ in self?.updateAutoGain(pressure: pressureTexture, energy: energyTexture) }
+            let exclude = scene.speakers.map { grid.cell(for: $0) }
+            cmd.addCompletedHandler { [weak self] _ in self?.updateAutoGain(pressure: pressureTexture, energy: energyTexture, exclude: exclude) }
         }
         cmd.commit()
     }
 
     /// Reads the (unified-memory) textures after a frame to keep the colour scale sensible.
-    private func updateAutoGain(pressure p: MTLTexture, energy e: MTLTexture) {
+    private func updateAutoGain(pressure p: MTLTexture, energy e: MTLTexture, exclude: [SIMD2<Int>]) {
         let n = gridSize
         var a = [Float](repeating: 0, count: n * n)
         var b = [Float](repeating: 0, count: n * n)
         a.withUnsafeMutableBytes { p.getBytes($0.baseAddress!, bytesPerRow: n * 4, from: MTLRegionMake2D(0, 0, n, n), mipmapLevel: 0) }
         b.withUnsafeMutableBytes { e.getBytes($0.baseAddress!, bytesPerRow: n * 4, from: MTLRegionMake2D(0, 0, n, n), mipmapLevel: 0) }
         var maxP: Float = 1e-6, maxE: Float = 1e-6
-        for v in a { maxP = max(maxP, abs(v)) }
-        for v in b { maxE = max(maxE, v) }
-        let targetP = min(max(0.9 / maxP, 0.05), 400)
-        let targetE = min(max(0.9 / maxE.squareRoot(), 0.05), 600)
+        for y in 0..<n {
+            for x in 0..<n {
+                // Ignore the hot spot right at the speakers so the room's field sets the colour scale.
+                if exclude.contains(where: { abs($0.x - x) < 9 && abs($0.y - y) < 9 }) { continue }
+                maxP = max(maxP, abs(a[y * n + x]))
+                maxE = max(maxE, b[y * n + x])
+            }
+        }
+        let targetP = min(max(0.9 / maxP, 1e-4), 400)
+        let targetE = min(max(0.9 / maxE.squareRoot(), 1e-4), 600)
+        if ProcessInfo.processInfo.environment["RESONANCE_DEBUG"] != nil { FileHandle.standardError.write(Data("maxP=\(maxP) maxE=\(maxE) tP=\(targetP) tE=\(targetE)\n".utf8)) }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.autoGain += (targetP - self.autoGain) * 0.15
-            self.autoEnergyGain += (targetE - self.autoEnergyGain) * 0.15
+            self.autoGain = targetP < self.autoGain ? targetP : min(targetP, self.autoGain * 1.6)
+            self.autoEnergyGain = targetE < self.autoEnergyGain ? targetE : min(targetE, self.autoEnergyGain * 1.6)
         }
     }
 }

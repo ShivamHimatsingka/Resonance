@@ -130,6 +130,7 @@ final class AppModel: ObservableObject {
     let sim: WaveSimulationController?
 
     private var task: Task<Void, Never>?
+    private var eqTask: Task<Void, Never>?
     private var clapListener: ClapListener?
 
     init() {
@@ -147,8 +148,12 @@ final class AppModel: ObservableObject {
         outputDevices = AudioDevices.outputs()
         builtInMic = AudioDevices.builtInMicrophone()
         if selectedOutputUID.isEmpty || !outputDevices.contains(where: { $0.uid == selectedOutputUID }) {
-            // Prefer a non-built-in output (external speakers / DAC) when present.
-            selectedOutputUID = (outputDevices.first(where: { !$0.isBuiltIn }) ?? AudioDevices.defaultOutput() ?? outputDevices.first)?.uid ?? ""
+            // Default to the system output (virtual loopback devices are never auto-selected).
+            let virtual = ["blackhole", "loopback", "soundflower", "zoom", "teams", "aggregate", "multi-output"]
+            let real = outputDevices.filter { d in !virtual.contains { d.name.lowercased().contains($0) } }
+            let sysDefault = AudioDevices.defaultOutput()
+            let pick = (sysDefault.flatMap { d in real.contains(d) ? d : nil }) ?? real.first(where: { !$0.isBuiltIn }) ?? real.first ?? outputDevices.first
+            selectedOutputUID = pick?.uid ?? ""
         }
     }
 
@@ -289,10 +294,16 @@ final class AppModel: ObservableObject {
 
     func generateEQ() {
         guard let a = analysis else { solution = nil; filters = []; return }
-        let s = AutoPEQSolver.solve(response: a.response, baseline: a.baseline, bandSNRs: a.averagedBandSNR)
-        solution = s
-        filters = s.filters
-        audition.setFilters(filters)
+        eqTask?.cancel()
+        eqTask = Task { [weak self] in
+            let s = await Task.detached(priority: .userInitiated) {
+                AutoPEQSolver.solve(response: a.response, baseline: a.baseline, bandSNRs: a.averagedBandSNR)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.solution = s
+            self.filters = s.filters
+            self.audition.setFilters(self.filters)
+        }
     }
 
     func updateFilterToggle() {

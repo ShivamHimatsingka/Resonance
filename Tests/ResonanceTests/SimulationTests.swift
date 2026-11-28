@@ -108,3 +108,45 @@ final class SimulationTests: XCTestCase {
         XCTAssertEqual(back.x, 2.25, accuracy: 0.05)
     }
 }
+
+final class GPUSimulationTests: XCTestCase {
+    func testGPUTonePropagatesWithoutNaN() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let c = try XCTUnwrap(WaveSimulationController(scene: SimScene(room: RoomDimensions(length: 3.9, width: 3.2, height: 2.5))))
+        c.excitation = .tone(45)
+        var r = c.runForTesting(steps: 4000)
+        print("GPU tone after 4000 steps:", r)
+        XCTAssertFalse(r.hasNaN)
+        XCTAssertGreaterThan(r.maxAbs, 0.01)
+        r = c.runForTesting(steps: 20000)
+        print("GPU tone after 24000 steps:", r)
+        XCTAssertFalse(r.hasNaN)
+        XCTAssertLessThan(r.maxAbs, 1000)
+        c.excitation = .pulses
+        r = c.runForTesting(steps: 6000)
+        print("GPU pulses:", r)
+        XCTAssertFalse(r.hasNaN)
+        XCTAssertGreaterThan(r.maxAbs, 0.001)
+    }
+}
+
+final class GPUTreatmentTests: XCTestCase {
+    func testTreatmentsStayStable() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        var scene = SimScene(room: RoomDimensions(length: 3.9, width: 3.2, height: 2.5))
+        let c = try XCTUnwrap(WaveSimulationController(scene: scene))
+        c.excitation = .tone(45)
+        _ = c.runForTesting(steps: 3000)
+        scene.items.append(scene.makeItem(.bassTrap, near: SIMD2(0.1, 0.1)))
+        scene.items.append(scene.makeItem(.bassTrap, near: SIMD2(3.8, 3.1)))
+        c.scene = scene
+        var last: Float = 0
+        for i in 0..<6 {
+            let r = c.runForTesting(steps: 4000)
+            print("with traps chunk", i, r)
+            XCTAssertFalse(r.hasNaN)
+            last = r.maxAbs
+        }
+        XCTAssertLessThan(last, 500, "field must not blow up with absorbers present")
+    }
+}

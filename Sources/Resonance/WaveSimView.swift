@@ -30,7 +30,8 @@ struct WaveSimView: View {
 
     var body: some View {
         if let sim = model.sim {
-            ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 8) {
+                toolPalette(sim)
                 GeometryReader { geo in
                     ZStack {
                         MetalWaveView(controller: sim, reduceMotion: reduceMotion)
@@ -44,13 +45,12 @@ struct WaveSimView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.08)))
                 }
                 .aspectRatio(sim.aspectRatio, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Room acoustic wave simulation, top-down view")
                 .accessibilityValue(accessibilitySummary)
                 .accessibilityAddTraits(.allowsDirectInteraction)
 
-                toolPalette(sim)
-                    .padding(10)
             }
             .onAppear {
                 if reduceMotion {

@@ -44,15 +44,29 @@ public enum AutoPEQSolver {
         let target = deviation.map { max($0 - settings.toleranceDB, 0) }
         let idx = Array(lo...hi)
 
-        func cost(_ filters: [PEQFilter]) -> Double {
+        // Work on the in-band grid points only; filter responses are cached per candidate.
+        let fvals = idx.map { freqs[$0] }
+        let tgt = idx.map { target[$0] }
+        let use = idx.map { usable[$0] }
+        func filterCurve(_ f: PEQFilter) -> [Double] {
+            let c = f.coefficients(sampleRate: settings.sampleRate)
+            return fvals.map { c.magnitudeDB(at: $0, sampleRate: settings.sampleRate) }
+        }
+        func cost(totalH: [Double]) -> Double {
             var total = 0.0
-            for i in idx where usable[i] {
-                var h = 0.0
-                for f in filters { h += peakingDB(f, at: freqs[i], fs: settings.sampleRate) }
-                let r = target[i] + h
+            for i in 0..<fvals.count where use[i] {
+                let r = tgt[i] + totalH[i]
                 total += r > 0 ? r * r : 0.5 * r * r
             }
             return total
+        }
+        func cost(_ filters: [PEQFilter]) -> Double {
+            var h = [Double](repeating: 0, count: fvals.count)
+            for f in filters where f.enabled {
+                let r = filterCurve(f)
+                for i in 0..<h.count { h[i] += r[i] }
+            }
+            return cost(totalH: h)
         }
 
         func residuals(_ filters: [PEQFilter]) -> [Double] {
@@ -72,28 +86,37 @@ public enum AutoPEQSolver {
             return g
         }
 
-        /// Pattern search on one filter within the set.
+        /// Pattern search on one filter within the set (other filters' responses are fixed and cached).
         func refine(_ filters: inout [PEQFilter], index k: Int, iterations: Int = 40) {
-            var best = cost(filters)
+            var others = [Double](repeating: 0, count: fvals.count)
+            for (j, f) in filters.enumerated() where j != k && f.enabled {
+                let r = filterCurve(f)
+                for i in 0..<others.count { others[i] += r[i] }
+            }
+            func trialCost(_ f: PEQFilter) -> Double {
+                let r = filterCurve(f)
+                var h = others
+                for i in 0..<h.count { h[i] += r[i] }
+                return cost(totalH: h)
+            }
+            var best = trialCost(filters[k])
             var stepF = 1.0 / 24.0, stepG = 1.5, stepQ = 0.2
             for _ in 0..<iterations {
                 var improved = false
                 let original = filters[k]
-                let trials: [PEQFilter] = [
-                    { var t = original; t.frequency *= pow(2, stepF); return t }(),
-                    { var t = original; t.frequency *= pow(2, -stepF); return t }(),
-                    { var t = original; t.gainDB += stepG; return t }(),
-                    { var t = original; t.gainDB -= stepG; return t }(),
-                    { var t = original; t.q *= 1 + stepQ; return t }(),
-                    { var t = original; t.q /= 1 + stepQ; return t }()
-                ]
+                var trials: [PEQFilter] = []
+                var t = original; t.frequency *= pow(2, stepF); trials.append(t)
+                t = original; t.frequency *= pow(2, -stepF); trials.append(t)
+                t = original; t.gainDB += stepG; trials.append(t)
+                t = original; t.gainDB -= stepG; trials.append(t)
+                t = original; t.q *= 1 + stepQ; trials.append(t)
+                t = original; t.q /= 1 + stepQ; trials.append(t)
                 for trial in trials {
-                    var candidate = filters
-                    candidate[k] = clamp(trial)
-                    let c = cost(candidate)
+                    let candidate = clamp(trial)
+                    let c = trialCost(candidate)
                     if c < best - 1e-9 {
                         best = c
-                        filters = candidate
+                        filters[k] = candidate
                         improved = true
                     }
                 }

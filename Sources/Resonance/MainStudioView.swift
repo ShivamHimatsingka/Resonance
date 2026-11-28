@@ -3,7 +3,7 @@ import ResonanceKit
 
 struct MainStudioView: View {
     @EnvironmentObject var model: AppModel
-    @SceneStorage("showInspector") private var showInspector = true
+    @SceneStorage("showInspectorV2") private var showInspector = false
     @SceneStorage("workflowStep") private var storedStep = WorkflowStep.setup.rawValue
 
     var body: some View {
@@ -103,7 +103,7 @@ struct StudioToolbar: ToolbarContent {
                 Text(model.statusText).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 if model.isBusy { LevelMeter(levelDB: model.inputLevelDB).frame(width: 70) }
             }
-            .frame(minWidth: 280)
+            .frame(minWidth: 120)
         }
         ToolbarItemGroup(placement: .primaryAction) {
             if model.isBusy {

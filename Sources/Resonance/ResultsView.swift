@@ -46,15 +46,13 @@ struct ResultsView: View {
     private func metricGrid(_ a: AnalysisResult) -> some View {
         let mid = a.reverb.midBandRT60
         let b = a.reverb.bands.first { $0.center == 1000 }?.metrics ?? a.reverb.broadband
-        return Grid(horizontalSpacing: 10, verticalSpacing: 10) {
-            GridRow {
-                MetricCard(title: "RT60 (mid band)", value: mid.map { String(format: "%.2f s", $0) } ?? "n/a",
-                           caption: "Target 0.25–0.5 s", tint: (mid ?? 0.4) > 0.55 ? .amber : .primary)
-                MetricCard(title: "EDT (1 kHz)", value: b.edt.map { String(format: "%.2f s", $0) } ?? "n/a", caption: "Early decay time")
-                MetricCard(title: "C50 (1 kHz)", value: b.c50.map { String(format: "%.1f dB", $0) } ?? "n/a", caption: "Speech clarity")
-                MetricCard(title: "C80 (1 kHz)", value: b.c80.map { String(format: "%.1f dB", $0) } ?? "n/a", caption: "Music clarity")
-                MetricCard(title: "Bass data valid from", value: String(format: "%.0f Hz", a.reliableFromHz), caption: "SNR ≥ 20 dB above this")
-            }
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
+            MetricCard(title: "RT60 (mid band)", value: mid.map { String(format: "%.2f s", $0) } ?? "n/a",
+                       caption: "Target 0.25–0.5 s", tint: (mid ?? 0.4) > 0.55 ? .amber : .primary)
+            MetricCard(title: "EDT (1 kHz)", value: b.edt.map { String(format: "%.2f s", $0) } ?? "n/a", caption: "Early decay time")
+            MetricCard(title: "C50 (1 kHz)", value: b.c50.map { String(format: "%.1f dB", $0) } ?? "n/a", caption: "Speech clarity")
+            MetricCard(title: "C80 (1 kHz)", value: b.c80.map { String(format: "%.1f dB", $0) } ?? "n/a", caption: "Music clarity")
+            MetricCard(title: "Bass data valid from", value: String(format: "%.0f Hz", a.reliableFromHz), caption: "SNR ≥ 20 dB above this")
         }
     }
 

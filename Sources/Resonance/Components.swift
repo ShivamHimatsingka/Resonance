@@ -102,7 +102,7 @@ struct MetricCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title2.weight(.semibold).monospacedDigit()).foregroundStyle(tint)
+            Text(value).font(.title3.weight(.semibold).monospacedDigit()).foregroundStyle(tint).lineLimit(1).minimumScaleFactor(0.6)
             if let caption { Text(caption).font(.caption2).foregroundStyle(.secondary) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -128,6 +128,7 @@ struct LengthField: View {
                     .textFieldStyle(.roundedBorder)
                     .multilineTextAlignment(.trailing)
                     .frame(width: 80)
+                    .labelsHidden()
                     .accessibilityLabel("\(title) in \(useFeet ? "feet" : "meters")")
                 Text(useFeet ? "ft" : "m").foregroundStyle(.secondary)
             }
