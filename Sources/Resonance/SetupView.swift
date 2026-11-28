@@ -93,7 +93,6 @@ struct MeasureView: View {
                     Image(systemName: model.isBusy ? "waveform" : "waveform.badge.mic")
                         .font(.system(size: 54))
                         .foregroundStyle(Color.electricCyan)
-                        .symbolEffect(.variableColor.iterative, isActive: model.isBusy)
                     Text(model.isBusy ? model.statusText : "Place the Mac at your listening position, at ear height")
                         .font(.title3.weight(.semibold))
                     Text(model.mode == .demo

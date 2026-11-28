@@ -97,8 +97,7 @@ struct StudioToolbar: ToolbarContent {
         ToolbarItem(placement: .principal) {
             HStack(spacing: 10) {
                 if model.isBusy {
-                    ProgressView().controlSize(.small)
-                    ProgressView(value: model.progress > 0 ? model.progress : nil).frame(width: 90)
+                    ProgressView(value: min(max(model.progress, 0), 1)).frame(width: 90)
                 }
                 Text(model.statusText).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 if model.isBusy { LevelMeter(levelDB: model.inputLevelDB).frame(width: 70) }

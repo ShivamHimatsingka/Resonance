@@ -40,8 +40,11 @@ public struct HealthComponent: Equatable, Identifiable {
 public struct HealthScore: Equatable {
     public var score: Int
     public var components: [HealthComponent]
+    /// True when bass data was unreliable (e.g. laptop speakers): the score is capped and flagged.
+    public var partial = false
 
     public var grade: String {
+        if partial { return "Partial data" }
         switch score {
         case 85...: return "Excellent"
         case 70..<85: return "Good"
@@ -101,7 +104,14 @@ public enum AcousticMetricsAnalyzer {
             } else { break }
         }
         let flagged = records.contains { $0.linearity?.flagged == true }
-        let health = healthScore(modes: modes, reverb: reverb, reflections: reflections)
+        var health = healthScore(modes: modes, reverb: reverb, reflections: reflections)
+        if reliableFrom > 63 {
+            health.partial = true
+            health.score = min(health.score, 79)
+            if let i = health.components.firstIndex(where: { $0.name == "Bass modes" }) {
+                health.components[i].explanation = String(format: "Bass below %.0f Hz could not be measured (speakers/noise).", reliableFrom)
+            }
+        }
         let recs = recommendations(modes: modes, reverb: reverb, reflections: reflections, room: room, reliableFrom: reliableFrom)
         return AnalysisResult(response: response, smoothedThird: response.smoothed(fraction: 3), baseline: baseline, modes: modes,
                               reverb: reverb, reflections: reflections, health: health, recommendations: recs,

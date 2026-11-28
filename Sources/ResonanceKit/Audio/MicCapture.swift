@@ -38,6 +38,9 @@ public final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         super.init()
     }
 
+    /// Current microphone authorization without prompting.
+    public static var authorizationStatus: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
+
     public static func requestAccess() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: return true
@@ -143,5 +146,22 @@ public final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
             let f = pos - Double(k)
             return x[k] * (1 - f) + x[k1] * f
         }
+    }
+}
+
+
+/// Limits how often a callback fires (audio buffers arrive ~100 times a second; the UI needs ~10).
+public final class RateLimiter {
+    private let interval: TimeInterval
+    private var last: TimeInterval = 0
+    private let lock = NSLock()
+
+    public init(interval: TimeInterval = 0.1) { self.interval = interval }
+
+    public func ready() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock(); defer { lock.unlock() }
+        if now - last >= interval { last = now; return true }
+        return false
     }
 }

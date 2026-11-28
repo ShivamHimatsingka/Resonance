@@ -3,6 +3,11 @@ import AVFoundation
 import AudioToolbox
 import CoreAudio
 
+public func resonanceLog(_ msg: @autoclosure () -> String) {
+    guard ProcessInfo.processInfo.environment["RESONANCE_DEBUG"] != nil else { return }
+    FileHandle.standardError.write(Data((String(format: "[%.2f] ", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000)) + msg() + "\n").utf8))
+}
+
 public enum SweepLength: Double, CaseIterable, Identifiable {
     case fiveSeconds = 5
     case tenSeconds = 10
@@ -28,6 +33,7 @@ public final class MeasurementRunner {
         guard await MicCapture.requestAccess() else { throw CaptureError.permissionDenied }
         guard AudioDevices.builtInMicrophone() != nil else { throw CaptureError.noBuiltInMicrophone }
 
+        resonanceLog("runner: begin")
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         engine.attach(player)
@@ -35,6 +41,7 @@ public final class MeasurementRunner {
             try engine.outputNode.auAudioUnit.setDeviceID(device.id)
         }
         let fs = engine.outputNode.outputFormat(forBus: 0).sampleRate
+        resonanceLog("runner: output fs=\(fs)")
         let config = SweepConfiguration(duration: sweepLength.rawValue, sampleRate: fs, amplitude: level)
         let sweep = SweepGenerator.make(config)
         let leadIn = 0.6, tail = 3.5
@@ -52,14 +59,18 @@ public final class MeasurementRunner {
         engine.mainMixerNode.outputVolume = 1.0
 
         let capture = MicCapture(sampleRate: fs)
+        let limiter = RateLimiter(interval: 0.1)
         capture.onBlock = { [weak self] level, _ in
+            guard limiter.ready() else { return }
             self?.onProgress?(Progress(phase: "Recording", fraction: -1, levelDB: level))
         }
         try capture.start()
+        resonanceLog("runner: capture started")
         guard await capture.waitUntilRunning() else {
             _ = capture.stop()
             throw CaptureError.noAudioReceived
         }
+        resonanceLog("runner: mic running")
         try await Task.sleep(nanoseconds: 400_000_000)
         engine.prepare()
         do { try engine.start() } catch {
@@ -68,6 +79,7 @@ public final class MeasurementRunner {
         }
         player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack) { _ in }
         player.play()
+        resonanceLog("runner: playing \(playback.count) samples")
 
         let total = Double(playback.count) / fs
         let start = Date()
@@ -80,7 +92,9 @@ public final class MeasurementRunner {
         }
         player.stop()
         engine.stop()
+        resonanceLog("runner: stopping")
         let recording = capture.stop()
+        resonanceLog("runner: recorded \(recording.count) samples")
         guard recording.count > Int(total * fs * 0.9) else { throw CaptureError.noAudioReceived }
         return (recording, sweep)
     }
@@ -98,8 +112,9 @@ public final class ClapListener {
         let cap = MicCapture(sampleRate: sampleRate)
         capture = cap
         let box = ClapBox(detector: ClapDetector(sampleRate: sampleRate))
+        let limiter = RateLimiter(interval: 0.1)
         cap.onBlock = { [weak self] level, block in
-            self?.onLevel?(level)
+            if limiter.ready() { self?.onLevel?(level) }
             box.feed(block)
         }
         try cap.start()

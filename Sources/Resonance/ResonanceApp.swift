@@ -7,7 +7,14 @@ struct ResonanceApp: App {
     @StateObject private var model = AppModel()
     @AppStorage("appearance") private var appearance = "dark"
 
+    /// Held for the life of the app: background measurements must not be throttled by App Nap
+    /// (a napping app resumes its main actor many seconds late, which looks like a hang).
+    private static let activity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        reason: "Room measurement and real-time audio")
+
     init() {
+        _ = ResonanceApp.activity
         NSApplication.shared.setActivationPolicy(.regular)
     }
 

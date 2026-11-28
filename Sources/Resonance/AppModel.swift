@@ -111,6 +111,7 @@ final class AppModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var micTestResult: String?
     @Published var micTesting = false
+    private var linearityPass = 0
 
     // Audition
     @Published var auditionRunning = false
@@ -168,14 +169,18 @@ final class AppModel: ObservableObject {
     func testMicrophone() {
         guard !isBusy, !micTesting else { return }
         micTesting = true
-        micTestResult = nil
+        micTestResult = MicCapture.authorizationStatus == .notDetermined ? "Waiting for microphone permission: click Allow in the macOS dialog…" : nil
         inputLevelDB = -120
         Task { [weak self] in
             guard let self else { return }
             defer { self.micTesting = false }
             guard await MicCapture.requestAccess() else { self.errorMessage = CaptureError.permissionDenied.localizedDescription; return }
             let capture = MicCapture(sampleRate: 48000)
-            capture.onBlock = { [weak self] level, _ in Task { @MainActor in self?.inputLevelDB = level } }
+            let limiter = RateLimiter(interval: 0.1)
+            capture.onBlock = { [weak self] level, _ in
+                guard limiter.ready() else { return }
+                Task { @MainActor in self?.inputLevelDB = level }
+            }
             do {
                 try capture.start()
                 guard await capture.waitUntilRunning() else { _ = capture.stop(); self.micTestResult = "No audio arrived from the microphone."; return }
@@ -214,7 +219,25 @@ final class AppModel: ObservableObject {
         isBusy = false
     }
 
+    /// Shows a clear message while macOS is asking for microphone access (the dialog can hide behind the window).
+    private func ensureMicrophoneAccess() async -> Bool {
+        switch MicCapture.authorizationStatus {
+        case .authorized: return true
+        case .notDetermined:
+            statusText = "Waiting for microphone permission: click Allow in the macOS dialog…"
+            return await MicCapture.requestAccess()
+        default:
+            errorMessage = CaptureError.permissionDenied.localizedDescription
+            return false
+        }
+    }
+
     private func performMeasurement() async {
+        if mode != .demo, !(await ensureMicrophoneAccess()) {
+            if errorMessage == nil { errorMessage = CaptureError.permissionDenied.localizedDescription }
+            statusText = "Microphone access needed"
+            return
+        }
         let index = records.count
         let label = "Position \(index + 1)"
         do {
@@ -241,6 +264,7 @@ final class AppModel: ObservableObject {
             default:
                 record = try await sweepMeasurement(label: label)
             }
+            resonanceLog("model: record processed")
             records.append(record)
             progress = 1
             statusText = "Analysing…"
@@ -260,15 +284,19 @@ final class AppModel: ObservableObject {
         runner.onProgress = { [weak self] p in
             Task { @MainActor in
                 guard let self else { return }
-                self.statusText = p.phase
-                if p.fraction >= 0 { self.progress = p.fraction * (self.linearityCheck ? 0.5 : 1) }
-                if p.levelDB > -119 { self.inputLevelDB = p.levelDB }
+                if p.fraction >= 0 {
+                    self.statusText = p.phase
+                    self.progress = (self.linearityPass == 1 ? 0.5 : 0) + p.fraction * (self.linearityCheck ? 0.5 : 1)
+                }
+                if p.levelDB > -119, abs(p.levelDB - self.inputLevelDB) > 0.5 { self.inputLevelDB = p.levelDB }
             }
         }
         let amplitude = pow(10, outputLevelDB / 20)
         let length = SweepLength(rawValue: sweepSeconds) ?? .tenSeconds
         statusText = "Measuring \(label)…"
+        linearityPass = 0
         let first = try await runner.record(sweepLength: length, level: amplitude)
+        resonanceLog("model: first sweep done")
         statusText = "Deconvolving…"
         let device = selectedOutput?.name ?? "default output"
         var record = await Task.detached {
@@ -276,6 +304,7 @@ final class AppModel: ObservableObject {
         }.value
         if linearityCheck {
             statusText = "Linearity check (quieter sweep)…"
+            linearityPass = 1
             let second = try await runner.record(sweepLength: length, level: amplitude * 0.25)
             let low = await Task.detached {
                 MeasurementProcessor.process(recording: second.recording, sweep: second.sweep, label: label + " (low)", source: "")
@@ -464,7 +493,11 @@ final class AppModel: ObservableObject {
     // MARK: Simulator actions
 
     func applyPreset(_ preset: VirtualRoom?) {
-        guard let preset else { mode = .sweep; return }
+        guard let preset else {
+            if mode == .demo { clearMeasurements() }   // never mix virtual and real positions
+            mode = .sweep
+            return
+        }
         mode = .demo
         clapTrigger = false
         demoRoom = preset
