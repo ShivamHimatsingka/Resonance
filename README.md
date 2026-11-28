@@ -5,7 +5,13 @@ It measures your room with the Mac's **built-in mic** while a sweep plays throug
 finds bass-mode problems, reverberation and reflections, generates a **cut-only parametric EQ**, lets you
 A/B it live, simulates treatments on a GPU wave model, and **proves the result by re-measuring**.
 
-Zero dependencies · fully offline · ~3 MB app · macOS 14+ · Swift 5.10+
+Zero dependencies · fully offline · ~4 MB app · macOS 14+ · Swift 5.10+
+
+![Visualizer: materials palette, live wave simulation with treatments, predicted reverb and Hear this room](docs/visualizer.jpg)
+*Visualizer: pick materials, place them in the room, watch the pressure waves, see the predicted RT60 and listen to the result.*
+
+![Results: room health, trust report and detected room modes](docs/results.jpg)
+*Results: health score, acoustic metrics, a trust report on the measurement, and detected modes matched to the room's theoretical modes (virtual bedroom shown).*
 
 ## Why it works without a calibrated mic
 A mic/speaker response is smooth and broad; room modes are narrow. Resonance therefore:

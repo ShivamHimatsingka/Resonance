@@ -225,6 +225,8 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
     public var brightness: Float = 1
     public private(set) var gridSize: Int
     private var autoGain: Float = 2
+    private var holdP: Float = 0
+    private var holdE: Float = 0
     private var autoEnergyGain: Float = 4
     private let lambda2: Float = 0.45
 
@@ -292,6 +294,8 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         rotation = 0
         autoGain = 20
         autoEnergyGain = 20
+        holdP = 0
+        holdE = 0
     }
 
     private func rebuildMaterials() {
@@ -463,8 +467,12 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
                 maxE = max(maxE, b[y * n + x])
             }
         }
-        let targetP = min(max(0.9 / maxP, 1e-4), 400)
-        let targetE = min(max(0.9 / maxE.squareRoot(), 1e-4), 600)
+        // Peak-hold with slow release (~2 s half-life): the colour scale must not creep up between pulses,
+        // otherwise every new wavefront would flash the whole room saturated.
+        holdP = max(maxP, holdP * 0.97)
+        holdE = max(maxE, holdE * 0.97)
+        let targetP = min(max(0.9 / holdP, 1e-4), 400)
+        let targetE = min(max(0.9 / holdE.squareRoot(), 1e-4), 600)
         if ProcessInfo.processInfo.environment["RESONANCE_DEBUG"] != nil { FileHandle.standardError.write(Data("maxP=\(maxP) maxE=\(maxE) tP=\(targetP) tE=\(targetE)\n".utf8)) }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
