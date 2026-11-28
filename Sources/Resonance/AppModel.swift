@@ -1,0 +1,482 @@
+import SwiftUI
+import AppKit
+import simd
+import UniformTypeIdentifiers
+import ResonanceKit
+
+enum WorkflowStep: String, CaseIterable, Identifiable {
+    case setup = "Setup"
+    case measure = "Measure"
+    case results = "Results"
+    case fix = "Fix"
+    case verify = "Verify"
+
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .setup: return "slider.horizontal.3"
+        case .measure: return "waveform.badge.mic"
+        case .results: return "chart.xyaxis.line"
+        case .fix: return "wrench.and.screwdriver"
+        case .verify: return "checkmark.seal"
+        }
+    }
+}
+
+enum MeasurementMode: String, CaseIterable, Identifiable {
+    case sweep = "Sweep"
+    case clap = "Clap"
+    case demo = "Virtual room"
+    var id: String { rawValue }
+}
+
+enum SimTool: String, CaseIterable, Identifiable {
+    case moveSpeakers = "Move Speakers"
+    case moveListener = "Move Listener"
+    case panel = "Place Acoustic Panel"
+    case bassTrap = "Place Corner Bass Trap"
+    case curtain = "Place Heavy Curtain"
+    case desk = "Place Desk / Furniture"
+
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .moveSpeakers: return "hifispeaker.2"
+        case .moveListener: return "laptopcomputer"
+        case .panel: return "rectangle.split.3x1"
+        case .bassTrap: return "triangle"
+        case .curtain: return "curtains.closed"
+        case .desk: return "table.furniture"
+        }
+    }
+    var itemKind: SimItemKind? {
+        switch self {
+        case .panel: return .acousticPanel
+        case .bassTrap: return .bassTrap
+        case .curtain: return .curtain
+        case .desk: return .desk
+        default: return nil
+        }
+    }
+}
+
+enum ExportFormat: String, CaseIterable, Identifiable {
+    case equalizerAPO = "EqualizerAPO / REW (.txt)"
+    case camilla = "CamillaDSP (.yml)"
+    case csv = "CSV (.csv)"
+    var id: String { rawValue }
+    var fileExtension: String { self == .equalizerAPO ? "txt" : (self == .camilla ? "yml" : "csv") }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    // Workflow
+    @Published var step: WorkflowStep = .setup
+    @Published var mode: MeasurementMode = .sweep
+    @Published var clapTrigger = false
+
+    // Room
+    @Published var room = RoomDimensions(length: 3.9, width: 3.2, height: 2.5) {
+        didSet {
+            guard room != oldValue else { return }
+            scene.resize(to: room)
+            analysisNeedsRefresh = true
+        }
+    }
+    @Published var demoRoom: VirtualRoom = .smallBedroom
+    @AppStorage("useFeet") var useFeet = false
+
+    // Audio
+    @Published var outputDevices: [AudioDevice] = []
+    @Published var selectedOutputUID: String = ""
+    @Published var builtInMic: AudioDevice?
+    @AppStorage("sweepSeconds") var sweepSeconds = 10.0
+    @Published var outputLevelDB = -12.0
+    @AppStorage("linearityCheck") var linearityCheck = true
+
+    // Results
+    @Published var records: [MeasurementRecord] = []
+    @Published var analysis: AnalysisResult?
+    @Published var solution: PEQSolution?
+    @Published var filters: [PEQFilter] = []
+    @Published var verification: VerificationResult?
+    @Published var verifyPosition = 0
+    private var analysisNeedsRefresh = false
+
+    // Progress
+    @Published var isBusy = false
+    @Published var statusText = "Ready"
+    @Published var progress: Double = 0
+    @Published var inputLevelDB: Double = -120
+    @Published var errorMessage: String?
+
+    // Audition
+    @Published var auditionRunning = false
+    @Published var auditionCorrected = false
+    @Published var auditionSource: AuditionSource = .musicLoop
+    @Published var auditionLevelDB = -26.0
+    @Published var auditionPeak: Float = 0
+    private let audition = AuditionEngine()
+    private var meterTimer: Timer?
+
+    // Simulator
+    @Published var scene: SimScene { didSet { sim?.scene = scene } }
+    @Published var tool: SimTool = .moveListener
+    @Published var excitedMode: Double?
+    @Published var showRays = true
+    @Published var stepsPerFrame = 90.0 { didSet { sim?.stepsPerFrame = Int(stepsPerFrame) } }
+    @AppStorage("simGrid") var simGrid = 256
+    @Published var brightness = 1.0 { didSet { sim?.brightness = Float(brightness) } }
+    let sim: WaveSimulationController?
+
+    private var task: Task<Void, Never>?
+    private var clapListener: ClapListener?
+
+    init() {
+        let initial = RoomDimensions(length: 3.9, width: 3.2, height: 2.5)
+        let s = SimScene(room: initial)
+        scene = s
+        let size = UserDefaults.standard.integer(forKey: "simGrid")
+        sim = WaveSimulationController(scene: s, gridSize: size == 384 ? 384 : 256)
+        refreshDevices()
+    }
+
+    // MARK: Devices
+
+    func refreshDevices() {
+        outputDevices = AudioDevices.outputs()
+        builtInMic = AudioDevices.builtInMicrophone()
+        if selectedOutputUID.isEmpty || !outputDevices.contains(where: { $0.uid == selectedOutputUID }) {
+            // Prefer a non-built-in output (external speakers / DAC) when present.
+            selectedOutputUID = (outputDevices.first(where: { !$0.isBuiltIn }) ?? AudioDevices.defaultOutput() ?? outputDevices.first)?.uid ?? ""
+        }
+    }
+
+    var selectedOutput: AudioDevice? { outputDevices.first { $0.uid == selectedOutputUID } }
+    var usingBuiltInSpeakers: Bool { selectedOutput?.isBuiltIn ?? false }
+
+    // MARK: Measuring
+
+    func measure() {
+        guard !isBusy else { return }
+        errorMessage = nil
+        step = .measure
+        isBusy = true
+        progress = 0
+        task = Task { [weak self] in
+            guard let self else { return }
+            await self.performMeasurement()
+            self.isBusy = false
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        statusText = "Cancelled"
+        isBusy = false
+    }
+
+    private func performMeasurement() async {
+        let index = records.count
+        let label = "Position \(index + 1)"
+        do {
+            var record: MeasurementRecord
+            switch (mode, clapTrigger) {
+            case (.demo, _):
+                statusText = "Simulating a sweep in “\(demoRoom.name)”…"
+                progress = 0.2
+                var vr = demoRoom
+                let offsets: [Double] = [0, 0.3, -0.3, 0.6, -0.6]
+                vr.listener.y = min(max(vr.listener.y + offsets[index % offsets.count], 0.3), vr.dimensions.width - 0.3)
+                let length = sweepSeconds
+                record = await Task.detached(priority: .userInitiated) {
+                    AppModel.demoMeasurement(room: vr, sweepSeconds: length, label: label, seed: UInt64(7 + index))
+                }.value
+            case (_, true):
+                statusText = "Waiting for a clap… (needs a quiet room)"
+                let listener = ClapListener()
+                clapListener = listener
+                listener.onLevel = { [weak self] level in Task { @MainActor in self?.inputLevelDB = level } }
+                let ir = try await listener.waitForClap()
+                statusText = "Analysing clap…"
+                record = await Task.detached { MeasurementProcessor.record(from: ir, label: label + " (clap)", source: "Clap impulse, built-in mic") }.value
+            default:
+                record = try await sweepMeasurement(label: label)
+            }
+            records.append(record)
+            progress = 1
+            statusText = "Analysing…"
+            await reanalyze(regenerateEQ: true)
+            statusText = "Measured \(label)"
+            step = .results
+        } catch is CancellationError {
+            statusText = "Cancelled"
+        } catch {
+            errorMessage = error.localizedDescription
+            statusText = "Measurement failed"
+        }
+    }
+
+    private func sweepMeasurement(label: String) async throws -> MeasurementRecord {
+        let runner = MeasurementRunner(outputDevice: selectedOutput)
+        runner.onProgress = { [weak self] p in
+            Task { @MainActor in
+                guard let self else { return }
+                self.statusText = p.phase
+                if p.fraction >= 0 { self.progress = p.fraction * (self.linearityCheck ? 0.5 : 1) }
+                if p.levelDB > -119 { self.inputLevelDB = p.levelDB }
+            }
+        }
+        let amplitude = pow(10, outputLevelDB / 20)
+        let length = SweepLength(rawValue: sweepSeconds) ?? .tenSeconds
+        statusText = "Measuring \(label)…"
+        let first = try await runner.record(sweepLength: length, level: amplitude)
+        statusText = "Deconvolving…"
+        let device = selectedOutput?.name ?? "default output"
+        var record = await Task.detached {
+            MeasurementProcessor.process(recording: first.recording, sweep: first.sweep, label: label, source: "Sweep via \(device), built-in mic")
+        }.value
+        if linearityCheck {
+            statusText = "Linearity check (quieter sweep)…"
+            let second = try await runner.record(sweepLength: length, level: amplitude * 0.25)
+            let low = await Task.detached {
+                MeasurementProcessor.process(recording: second.recording, sweep: second.sweep, label: label + " (low)", source: "")
+            }.value
+            record.linearity = MeasurementProcessor.linearity(high: record, low: low)
+        }
+        return record
+    }
+
+    nonisolated static func demoMeasurement(room: VirtualRoom, sweepSeconds: Double, label: String, seed: UInt64, eq: [PEQFilter] = []) -> MeasurementRecord {
+        let fs = 48000.0
+        let sweep = SweepGenerator.make(SweepConfiguration(duration: sweepSeconds, sampleRate: fs))
+        var playback = sweep.playbackSignal(leadIn: 0.5, tail: 3.5)
+        if !eq.isEmpty { playback = BiquadCascade(filters: eq, sampleRate: fs).process(playback) }
+        let rec = room.recording(playback: playback, sampleRate: fs, seed: seed)
+        return MeasurementProcessor.process(recording: rec, sweep: sweep, label: label, source: "Virtual room: \(room.name)", eqApplied: !eq.isEmpty)
+    }
+
+    func removeRecord(at index: Int) {
+        guard records.indices.contains(index) else { return }
+        records.remove(at: index)
+        Task { await reanalyze(regenerateEQ: true) }
+    }
+
+    func clearMeasurements() {
+        records.removeAll()
+        analysis = nil
+        solution = nil
+        filters = []
+        verification = nil
+        audition.setFilters([])
+    }
+
+    func reanalyze(regenerateEQ: Bool) async {
+        guard !records.isEmpty else { analysis = nil; return }
+        let recs = records
+        let r = room
+        let result = await Task.detached(priority: .userInitiated) { AcousticMetricsAnalyzer.analyze(records: recs, room: r) }.value
+        analysis = result
+        analysisNeedsRefresh = false
+        if regenerateEQ { generateEQ() }
+    }
+
+    func refreshIfNeeded() {
+        if analysisNeedsRefresh { Task { await reanalyze(regenerateEQ: true) } }
+    }
+
+    // MARK: Auto-PEQ
+
+    func generateEQ() {
+        guard let a = analysis else { solution = nil; filters = []; return }
+        let s = AutoPEQSolver.solve(response: a.response, baseline: a.baseline, bandSNRs: a.averagedBandSNR)
+        solution = s
+        filters = s.filters
+        audition.setFilters(filters)
+    }
+
+    func updateFilterToggle() {
+        guard let a = analysis, let s = solution else { return }
+        var updated = s
+        updated.filters = filters
+        let freqs = a.response.frequencies
+        updated.correctionCurve = freqs.map { f in filters.filter { $0.enabled }.reduce(0.0) { $0 + $1.coefficients(sampleRate: 48000).magnitudeDB(at: f, sampleRate: 48000) } }
+        solution = updated
+        audition.setFilters(filters)
+    }
+
+    var predictedResponse: FrequencyResponse? {
+        guard let a = analysis, let s = solution else { return nil }
+        return s.predicted(from: a.response)
+    }
+
+    // MARK: Audition
+
+    func toggleAudition() {
+        if auditionRunning {
+            audition.stop()
+            auditionRunning = false
+            meterTimer?.invalidate()
+        } else {
+            do {
+                audition.levelDB = auditionLevelDB
+                audition.corrected = auditionCorrected
+                try audition.start(source: auditionSource, outputDevice: selectedOutput, filters: filters)
+                auditionRunning = true
+                meterTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.auditionPeak = self?.audition.takePeak() ?? 0 }
+                }
+            } catch {
+                errorMessage = "Audition failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setAuditionCorrected(_ on: Bool) {
+        auditionCorrected = on
+        audition.corrected = on
+    }
+
+    func setAuditionLevel(_ db: Double) {
+        auditionLevelDB = db
+        audition.levelDB = db
+    }
+
+    func changeAuditionSource(_ source: AuditionSource) {
+        auditionSource = source
+        if auditionRunning { toggleAudition(); toggleAudition() }
+    }
+
+    // MARK: Verify
+
+    func verify() {
+        guard !isBusy, let a = analysis, let s = solution, records.indices.contains(verifyPosition) else { return }
+        errorMessage = nil
+        isBusy = true
+        progress = 0
+        task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isBusy = false }
+            do {
+                let before = self.records[self.verifyPosition]
+                let active = self.filters.filter { $0.enabled }
+                var after: MeasurementRecord
+                let label = before.label + " + EQ"
+                if self.mode == .demo {
+                    self.statusText = "Simulating sweep with the EQ applied…"
+                    var vr = self.demoRoom
+                    let offsets: [Double] = [0, 0.3, -0.3, 0.6, -0.6]
+                    vr.listener.y = min(max(vr.listener.y + offsets[self.verifyPosition % offsets.count], 0.3), vr.dimensions.width - 0.3)
+                    let length = self.sweepSeconds
+                    let seed = UInt64(100 + self.verifyPosition)
+                    after = await Task.detached { AppModel.demoMeasurement(room: vr, sweepSeconds: length, label: label, seed: seed, eq: active) }.value
+                } else {
+                    self.statusText = "Measuring again with the EQ applied (same position)…"
+                    let runner = MeasurementRunner(outputDevice: self.selectedOutput)
+                    runner.onProgress = { [weak self] p in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if p.fraction >= 0 { self.progress = p.fraction }
+                            if p.levelDB > -119 { self.inputLevelDB = p.levelDB }
+                        }
+                    }
+                    let length = SweepLength(rawValue: self.sweepSeconds) ?? .tenSeconds
+                    let out = try await runner.record(sweepLength: length, level: pow(10, self.outputLevelDB / 20), eq: active)
+                    after = await Task.detached { MeasurementProcessor.process(recording: out.recording, sweep: out.sweep, label: label, source: "Sweep through Auto-PEQ", eqApplied: true) }.value
+                }
+                let modes = a.modes
+                self.verification = Verifier.verify(before: before, after: after, solution: s, modes: modes)
+                self.statusText = "Verification complete"
+                self.step = .verify
+            } catch {
+                self.errorMessage = error.localizedDescription
+                self.statusText = "Verification failed"
+            }
+        }
+    }
+
+    // MARK: Export
+
+    func exportEQ(_ format: ExportFormat) {
+        let active = filters.filter { $0.enabled }
+        guard !active.isEmpty else { errorMessage = "There are no active EQ filters to export."; return }
+        let text: String
+        switch format {
+        case .equalizerAPO: text = PEQExport.equalizerAPO(active)
+        case .camilla: text = PEQExport.camillaDSP(active)
+        case .csv: text = PEQExport.csv(active)
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Resonance-PEQ.\(format.fileExtension)"
+        panel.allowedContentTypes = [UTType(filenameExtension: format.fileExtension) ?? .plainText]
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do { try text.write(to: url, atomically: true, encoding: .utf8) } catch {
+                Task { @MainActor in self.errorMessage = "Could not save: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    // MARK: Simulator actions
+
+    func applyPreset(_ preset: VirtualRoom?) {
+        guard let preset else { mode = .sweep; return }
+        mode = .demo
+        clapTrigger = false
+        demoRoom = preset
+        room = preset.dimensions
+        var s = SimScene(room: preset.dimensions)
+        s.speakers = [SIMD2(preset.source.x, preset.source.y), SIMD2(preset.source.x, preset.dimensions.width - preset.source.y)]
+        s.listener = SIMD2(preset.listener.x, preset.listener.y)
+        scene = s
+        clearMeasurements()
+    }
+
+    func place(_ kind: SimItemKind, near p: SIMD2<Double>, undo: UndoManager?) {
+        let item = scene.makeItem(kind, near: p)
+        addItems([item], undo: undo)
+    }
+
+    func addItems(_ items: [SimItem], undo: UndoManager?) {
+        let ids = items.map { $0.id }
+        scene.items.append(contentsOf: items)
+        undo?.registerUndo(withTarget: self) { target in
+            target.scene.items.removeAll { ids.contains($0.id) }
+        }
+        undo?.setActionName("Add Treatment")
+    }
+
+    func clearTreatments(undo: UndoManager?) {
+        let old = scene.items
+        guard !old.isEmpty else { return }
+        scene.items = []
+        undo?.registerUndo(withTarget: self) { target in target.scene.items = old }
+        undo?.setActionName("Clear Treatments")
+    }
+
+    func preview(_ hint: PlacementHint, undo: UndoManager?) {
+        let items = TreatmentPlanner.items(for: hint, scene: scene)
+        let fresh = items.filter { new in !scene.items.contains { $0.kind == new.kind && simd_distance($0.center, new.center) < 0.4 } }
+        addItems(fresh, undo: undo)
+        step = .fix
+        sim?.resetField()
+    }
+
+    func exciteMode(_ frequency: Double?) {
+        excitedMode = frequency
+        if let f = frequency {
+            sim?.excitation = .tone(f)
+            sim?.displayMode = .steadyState
+        } else {
+            sim?.excitation = .pulses
+            sim?.displayMode = .live
+        }
+        sim?.resetField()
+    }
+
+    // MARK: Formatting
+
+    func formatLength(_ meters: Double) -> String {
+        useFeet ? String(format: "%.1f ft", meters * 3.28084) : String(format: "%.2f m", meters)
+    }
+}
