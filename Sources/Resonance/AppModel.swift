@@ -109,6 +109,8 @@ final class AppModel: ObservableObject {
     @Published var progress: Double = 0
     @Published var inputLevelDB: Double = -120
     @Published var errorMessage: String?
+    @Published var micTestResult: String?
+    @Published var micTesting = false
 
     // Audition
     @Published var auditionRunning = false
@@ -159,6 +161,37 @@ final class AppModel: ObservableObject {
 
     var selectedOutput: AudioDevice? { outputDevices.first { $0.uid == selectedOutputUID } }
     var usingBuiltInSpeakers: Bool { selectedOutput?.isBuiltIn ?? false }
+
+    // MARK: Microphone check
+
+    /// Records 4 s from the built-in mic so the user can confirm permission, level and signal path.
+    func testMicrophone() {
+        guard !isBusy, !micTesting else { return }
+        micTesting = true
+        micTestResult = nil
+        inputLevelDB = -120
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.micTesting = false }
+            guard await MicCapture.requestAccess() else { self.errorMessage = CaptureError.permissionDenied.localizedDescription; return }
+            let capture = MicCapture(sampleRate: 48000)
+            capture.onBlock = { [weak self] level, _ in Task { @MainActor in self?.inputLevelDB = level } }
+            do {
+                try capture.start()
+                guard await capture.waitUntilRunning() else { _ = capture.stop(); self.micTestResult = "No audio arrived from the microphone."; return }
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                let samples = capture.stop()
+                let peak = Num.db(amplitude: samples.map { abs($0) }.max() ?? 0)
+                let rms = Num.db(amplitude: DSPMath.rms(samples))
+                if peak < -80 { self.micTestResult = String(format: "Very quiet (peak %.0f dBFS). Check the input volume and that the mic is not muted.", peak) }
+                else if peak > -3 { self.micTestResult = String(format: "Clipping (peak %.0f dBFS). Lower the input volume in System Settings → Sound.", peak) }
+                else { self.micTestResult = String(format: "Microphone OK: peak %.0f dBFS, average %.0f dBFS.", peak, rms) }
+            } catch {
+                _ = capture.stop()
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
 
     // MARK: Measuring
 

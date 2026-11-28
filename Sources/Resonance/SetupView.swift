@@ -35,7 +35,16 @@ struct SetupView: View {
                     Banner(symbol: "exclamationmark.triangle.fill",
                            text: "Laptop speakers cannot produce bass below roughly 150 Hz, so room modes cannot be measured with them. Reverberation and reflections still work. Connect external speakers for a full measurement.")
                 }
-                Button("Refresh Devices", systemImage: "arrow.clockwise") { model.refreshDevices() }
+                HStack {
+                    Button("Refresh Devices", systemImage: "arrow.clockwise") { model.refreshDevices() }
+                    Button(model.micTesting ? "Listening…" : "Test Microphone (4 s)", systemImage: "mic") { model.testMicrophone() }
+                        .disabled(model.micTesting || model.isBusy || model.builtInMic == nil)
+                        .help("Makes some noise (talk or clap) and confirm the level meter moves")
+                }
+                if model.micTesting || model.micTestResult != nil {
+                    LevelMeter(levelDB: model.inputLevelDB)
+                    if let r = model.micTestResult { Text(r).font(.callout).foregroundStyle(.secondary) }
+                }
             }
             Section("Measurement") {
                 Picker("Sweep length", selection: model.$sweepSeconds) {

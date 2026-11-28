@@ -122,6 +122,9 @@ struct WaveSimView: View {
                 Text("Speed").font(.caption)
                 Slider(value: $model.stepsPerFrame, in: 20...300).frame(width: 90)
                     .accessibilityLabel("Simulation speed")
+                Text("Brightness").font(.caption)
+                Slider(value: $model.brightness, in: 0.3...3).frame(width: 70)
+                    .accessibilityLabel("Simulation brightness")
                 Text(String(format: "×%.2f real time", sim.timeScale)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             .font(.caption)
