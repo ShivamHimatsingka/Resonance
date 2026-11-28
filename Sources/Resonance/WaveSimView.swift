@@ -74,17 +74,6 @@ struct WaveSimView: View {
     private func toolPalette(_ sim: WaveSimulationController) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
-                ForEach(SimTool.allCases) { t in
-                    Button { model.tool = t } label: {
-                        Image(systemName: t.symbol).frame(width: 26, height: 22)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(model.tool == t ? Color.electricCyan : nil)
-                    .help(t.rawValue)
-                    .accessibilityLabel(t.rawValue)
-                    .accessibilityAddTraits(model.tool == t ? .isSelected : [])
-                }
-                Divider().frame(height: 20)
                 Menu {
                     Button("Pulses (show wavefronts)") { model.exciteMode(nil) }
                     if let a = model.analysis {
@@ -256,36 +245,6 @@ struct WaveSimView: View {
         let lc = pt(scene.listener)
         ctx.fill(Path(ellipseIn: CGRect(x: lc.x - 10, y: lc.y - 10, width: 20, height: 20)), with: .color(.white))
         ctx.draw(Text(Image(systemName: "laptopcomputer")).font(.system(size: 11)).foregroundStyle(Color.obsidian), at: lc)
-    }
-}
-
-struct FixView: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 12) {
-            WaveSimView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HStack(alignment: .top, spacing: 14) {
-                GroupBox("Auto-PEQ") {
-                    if model.filters.isEmpty {
-                        Text(model.analysis == nil ? "Measure the room first." : "No reliable narrow peak needs a cut.")
-                            .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(model.filters) { f in
-                                Text(String(format: "%@  %.1f Hz   Q %.1f   %.1f dB", f.enabled ? "●" : "○", f.frequency, f.q, f.gainDB))
-                                    .font(.callout.monospacedDigit())
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                AuditionPanel().frame(maxWidth: 380)
-            }
-            .frame(maxHeight: 200)
-        }
-        .padding(14)
     }
 }
 

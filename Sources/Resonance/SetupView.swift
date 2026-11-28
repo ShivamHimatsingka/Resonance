@@ -16,6 +16,21 @@ struct SetupView: View {
                 LengthField(title: "Width", meters: widthBinding, useFeet: model.useFeet)
                 LengthField(title: "Height", meters: heightBinding, useFeet: model.useFeet)
                 Toggle("Use feet", isOn: model.$useFeet)
+                Text("Type a size and press Return, or use the arrows. You can also let Resonance estimate it from a measurement.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("Estimate Size from Measurement", systemImage: "ruler") { model.estimateRoomSize() }
+                        .disabled(model.analysis == nil)
+                        .help("Finds the room size whose bass modes best explain the peaks that were measured")
+                    if model.analysis == nil { Text("Measure first").font(.caption).foregroundStyle(.secondary) }
+                }
+                if let e = model.roomEstimate {
+                    Banner(symbol: "ruler", text: String(format: "Estimated %@ × %@ × %@ (%@ confidence, %d of %d peaks explained). Width and height can be swapped by this method: check them.",
+                                                          model.formatLength(e.dimensions.length), model.formatLength(e.dimensions.width), model.formatLength(e.dimensions.height),
+                                                          e.confidence.rawValue.lowercased(), e.matchedPeaks, e.totalPeaks), tint: .electricCyan)
+                    Button("Use This Size", systemImage: "checkmark") { model.applyRoomEstimate() }.buttonStyle(.borderedProminent)
+                }
+                if let m = model.estimateMessage { Text(m).font(.callout).foregroundStyle(Color.amber) }
             }
             Section("Speakers & microphone") {
                 Picker("Play sweep through", selection: $model.selectedOutputUID) {

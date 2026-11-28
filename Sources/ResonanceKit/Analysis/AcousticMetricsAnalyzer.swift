@@ -54,7 +54,18 @@ public struct HealthScore: Equatable {
     }
 }
 
+public enum TrustStatus { case good, caution, poor }
+
+/// One reason to trust (or not trust) the current results.
+public struct TrustCheck: Identifiable {
+    public var id: String { title }
+    public var title: String
+    public var status: TrustStatus
+    public var detail: String
+}
+
 public struct AnalysisResult {
+    public var trust: [TrustCheck] = []
     public var response: FrequencyResponse
     public var smoothedThird: FrequencyResponse
     public var baseline: [Double]
@@ -113,10 +124,57 @@ public enum AcousticMetricsAnalyzer {
             }
         }
         let recs = recommendations(modes: modes, reverb: reverb, reflections: reflections, room: room, reliableFrom: reliableFrom)
-        return AnalysisResult(response: response, smoothedThird: response.smoothed(fraction: 3), baseline: baseline, modes: modes,
+        let trust = trustChecks(records: records, modes: modes, reverb: reverb, reliableFrom: reliableFrom, flagged: flagged, room: room)
+        return AnalysisResult(trust: trust, response: response, smoothedThird: response.smoothed(fraction: 3), baseline: baseline, modes: modes,
                               reverb: reverb, reflections: reflections, health: health, recommendations: recs,
                               averagedBandSNR: snr, positionsUsed: records.count, reliableFromHz: reliableFrom,
                               linearityFlagged: flagged, room: room)
+    }
+
+    static func trustChecks(records: [MeasurementRecord], modes: [DetectedMode], reverb: ReverbResult, reliableFrom: Double,
+                            flagged: Bool, room: RoomDimensions) -> [TrustCheck] {
+        var out: [TrustCheck] = []
+        out.append(TrustCheck(title: "Bass signal-to-noise",
+                              status: reliableFrom <= 63 ? .good : (reliableFrom <= 125 ? .caution : .poor),
+                              detail: reliableFrom <= 63 ? "Bass is measurable down to about \(Int(reliableFrom)) Hz."
+                                  : "Bass below about \(Int(reliableFrom)) Hz is buried in noise or the speakers do not reproduce it. Modes there are not shown as reliable."))
+        let linearityChecked = records.contains { $0.linearity != nil }
+        out.append(TrustCheck(title: "Mic / system linearity",
+                              status: flagged ? .caution : (linearityChecked ? .good : .caution),
+                              detail: flagged ? "Two sweeps 12 dB apart disagree: the mic or speaker applied compression/AGC. Bass heights are less trustworthy."
+                                  : (linearityChecked ? "Two sweeps 12 dB apart agree: the chain behaves linearly." : "Linearity was not checked for this measurement.")))
+        out.append(TrustCheck(title: "Number of positions",
+                              status: records.count >= 3 ? .good : .caution,
+                              detail: records.count >= 3 ? "\(records.count) positions are averaged, so single-spot peaks and nulls are suppressed."
+                                  : "Only \(records.count) position. Measure 3–5 nearby spots; one spot can sit in a null or on a peak."))
+        if records.count >= 2 {
+            let perRecord = records.map { r -> [DetectedMode] in
+                let resp = r.response
+                let base = BaselineEstimator.baseline(for: resp.smoothed(fraction: 24).db)
+                return ModeDetector.detect(response: resp, baseline: base, bandSNRs: r.bandSNR, room: room)
+            }
+            let top = modes.filter { $0.reliable }.prefix(5)
+            let agree = top.filter { m in perRecord.allSatisfy { $0.contains { abs($0.frequency - m.frequency) <= max(2.5, 0.03 * m.frequency) } } }.count
+            let share = top.isEmpty ? 0 : Double(agree) / Double(top.count)
+            out.append(TrustCheck(title: "Repeatability between positions",
+                                  status: share >= 0.7 ? .good : (share >= 0.4 ? .caution : .poor),
+                                  detail: top.isEmpty ? "No reliable modes to compare." : "\(agree) of the \(top.count) strongest modes appear at every position (true room modes should)."))
+        }
+        let predicted = RoomModeCalculator.predictedModes(room: room)
+        let reliable = modes.filter { $0.reliable }.prefix(5)
+        if !reliable.isEmpty {
+            let hits = reliable.filter { RoomModeCalculator.match(frequency: $0.frequency, in: predicted) != nil }.count
+            let share = Double(hits) / Double(reliable.count)
+            out.append(TrustCheck(title: "Peaks match the room size you entered",
+                                  status: share >= 0.6 ? .good : (share >= 0.3 ? .caution : .poor),
+                                  detail: "\(hits) of \(reliable.count) strongest peaks sit where a \(String(format: "%.1f × %.1f × %.1f", room.length, room.width, room.height)) m room should have modes. A low score means the entered size is off or the peaks are position-specific."))
+        }
+        let mid = reverb.bands.first { $0.center == 1000 }?.metrics ?? reverb.broadband
+        out.append(TrustCheck(title: "Reverberation data",
+                              status: mid.reliable ? .good : .caution,
+                              detail: mid.reliable ? String(format: "Decay range %.0f dB: RT60 is trustworthy.", mid.dynamicRangeDB)
+                                  : String(format: "Decay range only %.0f dB (need 35): RT60 may read too long or short. Measure in a quieter moment or louder.", mid.dynamicRangeDB)))
+        return out
     }
 
     static func healthScore(modes: [DetectedMode], reverb: ReverbResult, reflections: ReflectionResult) -> HealthScore {

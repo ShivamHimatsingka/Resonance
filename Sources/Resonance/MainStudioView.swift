@@ -16,7 +16,7 @@ struct MainStudioView: View {
                 case .setup: SetupView()
                 case .measure: MeasureView()
                 case .results: ResultsView()
-                case .fix: FixView()
+                case .fix: VisualizerView()
                 case .verify: VerifyView()
                 }
             }

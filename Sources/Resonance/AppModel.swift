@@ -8,7 +8,7 @@ enum WorkflowStep: String, CaseIterable, Identifiable {
     case setup = "Setup"
     case measure = "Measure"
     case results = "Results"
-    case fix = "Fix"
+    case fix = "Visualizer"
     case verify = "Verify"
 
     var id: String { rawValue }
@@ -17,7 +17,7 @@ enum WorkflowStep: String, CaseIterable, Identifiable {
         case .setup: return "slider.horizontal.3"
         case .measure: return "waveform.badge.mic"
         case .results: return "chart.xyaxis.line"
-        case .fix: return "wrench.and.screwdriver"
+        case .fix: return "cube.transparent"
         case .verify: return "checkmark.seal"
         }
     }
@@ -36,7 +36,9 @@ enum SimTool: String, CaseIterable, Identifiable {
     case panel = "Place Acoustic Panel"
     case bassTrap = "Place Corner Bass Trap"
     case curtain = "Place Heavy Curtain"
+    case sofa = "Place Sofa / Soft Furniture"
     case desk = "Place Desk / Furniture"
+    case window = "Place Glass Window"
 
     var id: String { rawValue }
     var symbol: String {
@@ -46,7 +48,9 @@ enum SimTool: String, CaseIterable, Identifiable {
         case .panel: return "rectangle.split.3x1"
         case .bassTrap: return "triangle"
         case .curtain: return "curtains.closed"
+        case .sofa: return "sofa"
         case .desk: return "table.furniture"
+        case .window: return "rectangle.split.2x1"
         }
     }
     var itemKind: SimItemKind? {
@@ -54,7 +58,9 @@ enum SimTool: String, CaseIterable, Identifiable {
         case .panel: return .acousticPanel
         case .bassTrap: return .bassTrap
         case .curtain: return .curtain
+        case .sofa: return .sofa
         case .desk: return .desk
+        case .window: return .glassWindow
         default: return nil
         }
     }
@@ -123,7 +129,19 @@ final class AppModel: ObservableObject {
     private var meterTimer: Timer?
 
     // Simulator
-    @Published var scene: SimScene { didSet { sim?.scene = scene } }
+    @Published var scene: SimScene { didSet { sim?.scene = scene; if roomSimBuffers != nil { roomSimStale = true } } }
+    @Published var materialThickness = 0.10
+    // Room sound simulation
+    @Published var roomSimRendering = false
+    @Published var roomSimPlaying = false
+    @Published var roomSimTreated = true
+    @Published var roomSimStale = false
+    private var roomSimBuffers: (current: [Float], treated: [Float])?
+    // Room size estimate and accuracy self-test
+    @Published var roomEstimate: RoomEstimate?
+    @Published var estimateMessage: String?
+    @Published var selfTest: SelfTestResult?
+    @Published var selfTestRunning = false
     @Published var tool: SimTool = .moveListener
     @Published var excitedMode: Double?
     @Published var showRays = true
@@ -510,7 +528,7 @@ final class AppModel: ObservableObject {
     }
 
     func place(_ kind: SimItemKind, near p: SIMD2<Double>, undo: UndoManager?) {
-        let item = scene.makeItem(kind, near: p)
+        let item = scene.makeItem(kind, near: p, thickness: kind == .acousticPanel ? materialThickness : nil)
         addItems([item], undo: undo)
     }
 
@@ -549,6 +567,82 @@ final class AppModel: ObservableObject {
             sim?.displayMode = .live
         }
         sim?.resetField()
+    }
+
+    // MARK: Room size estimate
+
+    func estimateRoomSize() {
+        guard let a = analysis else { estimateMessage = "Measure the room first."; return }
+        if let e = RoomSizeEstimator.estimate(modes: a.modes, reliableFrom: a.reliableFromHz) {
+            roomEstimate = e
+            estimateMessage = nil
+        } else {
+            roomEstimate = nil
+            estimateMessage = "Not enough reliable bass peaks to estimate the size (need at least 3). Measure through speakers that reproduce bass, or enter the size by hand."
+        }
+    }
+
+    func applyRoomEstimate() {
+        guard let e = roomEstimate else { return }
+        room = e.dimensions
+        roomEstimate = nil
+        Task { await reanalyze(regenerateEQ: true) }
+    }
+
+    // MARK: Accuracy self-test
+
+    func runSelfTest() {
+        guard !selfTestRunning else { return }
+        selfTestRunning = true
+        Task { [weak self] in
+            let r = await Task.detached(priority: .userInitiated) { AccuracySelfTest.run() }.value
+            self?.selfTest = r
+            self?.selfTestRunning = false
+        }
+    }
+
+    // MARK: Hear the room
+
+    var predictedRT60: (before: Double, after: Double) {
+        RoomAuralizer.predictedRT60(room: room, measuredRT60: analysis?.reverb.midBandRT60, items: scene.items)
+    }
+
+    /// Renders the music through the current room and through the room with your treatments, then loops it with an A/B switch.
+    func playRoomSim() {
+        guard !roomSimRendering else { return }
+        roomSimRendering = true
+        if auditionRunning { toggleAudition() }
+        let r = room, sc = scene, rt = analysis?.reverb.midBandRT60
+        Task { [weak self] in
+            let bufs = await Task.detached(priority: .userInitiated) {
+                RoomAuralizer.auralize(room: r, scene: sc, measuredRT60: rt, sampleRate: 48000)
+            }.value
+            guard let self else { return }
+            self.roomSimBuffers = bufs
+            self.roomSimStale = false
+            self.roomSimRendering = false
+            self.startRoomSim()
+        }
+    }
+
+    private func startRoomSim() {
+        guard let b = roomSimBuffers else { return }
+        do {
+            audition.levelDB = auditionLevelDB
+            audition.corrected = roomSimTreated
+            try audition.start(source: .room(current: b.current, treated: b.treated, sampleRate: 48000), outputDevice: selectedOutput, filters: [])
+            roomSimPlaying = true
+        } catch { errorMessage = "Playback failed: \(error.localizedDescription)" }
+    }
+
+    func stopRoomSim() {
+        audition.stop()
+        roomSimPlaying = false
+    }
+
+    func setRoomSimTreated(_ on: Bool) {
+        roomSimTreated = on
+        audition.corrected = on
     }
 
     // MARK: Formatting

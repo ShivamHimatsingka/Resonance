@@ -15,6 +15,11 @@ A mic/speaker response is smooth and broad; room modes are narrow. Resonance the
 - averages up to 5 positions, and
 - **verifies** with a before/after re-measurement (same mic, same position, so the mic response cancels exactly).
 
+## New in 1.1
+- **Visualizer** (sidebar step 4): labelled materials with absorption values, panel thickness, predicted RT60 before/after, and **Hear this room**: music rendered through your current room vs the room with your materials (A/B while it plays).
+- **Estimate room size** from the measured bass modes.
+- **Accuracy checks**: a trust report on every measurement (SNR, linearity, repeatability between positions, match with room size) and a one-click **self-test** on a virtual room with known answers.
+
 ## Reliability guide
 | Result | Reliability |
 |---|---|

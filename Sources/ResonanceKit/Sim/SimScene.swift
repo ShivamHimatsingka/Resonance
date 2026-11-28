@@ -3,7 +3,7 @@ import simd
 
 /// Things the user can place in the 2D plan-view sandbox.
 public enum SimItemKind: String, CaseIterable, Identifiable {
-    case acousticPanel, bassTrap, curtain, desk, glassWindow
+    case acousticPanel, bassTrap, curtain, sofa, desk, glassWindow
 
     public var id: String { rawValue }
 
@@ -12,6 +12,7 @@ public enum SimItemKind: String, CaseIterable, Identifiable {
         case .acousticPanel: return "Acoustic panel"
         case .bassTrap: return "Corner bass trap"
         case .curtain: return "Heavy curtain"
+        case .sofa: return "Sofa / soft furniture"
         case .desk: return "Desk / furniture"
         case .glassWindow: return "Glass window"
         }
@@ -23,7 +24,8 @@ public enum SimItemKind: String, CaseIterable, Identifiable {
         case .acousticPanel: return 0.85
         case .bassTrap: return 0.92
         case .curtain: return 0.45
-        case .desk: return 0.0
+        case .sofa: return 0.35
+        case .desk: return 0.05
         case .glassWindow: return 0.02
         }
     }
@@ -33,12 +35,36 @@ public enum SimItemKind: String, CaseIterable, Identifiable {
     /// thin panels do very little at 100 Hz while thick corner traps still work.
     public var isSolid: Bool { self == .desk || self == .glassWindow }
 
+    /// Short description shown next to the material in the visualizer.
+    public var blurb: String {
+        switch self {
+        case .acousticPanel: return "Absorbs mids/highs well; thin panels do little in the bass."
+        case .bassTrap: return "Thick corner absorber: the only one that really tames bass modes."
+        case .curtain: return "Light, thin: calms flutter echo and brightness, not bass."
+        case .sofa: return "Soft furniture absorbs mids/highs and a little bass."
+        case .desk: return "Hard furniture: reflects sound and changes the room's modes."
+        case .glassWindow: return "Reflective at high frequencies; slightly absorbs bass."
+        }
+    }
+
+    /// Absorption at low frequencies (< ~250 Hz) for a layer of the given thickness: porous absorbers only
+    /// work once they are a good fraction of a quarter wavelength thick.
+    public func lowFrequencyAlpha(thickness: Double) -> Double {
+        switch self {
+        case .acousticPanel, .curtain, .sofa: return nominalAlpha * min(1, pow(thickness / 0.25, 1.5))
+        case .bassTrap: return nominalAlpha * min(1, thickness / 0.35)
+        case .glassWindow: return 0.10
+        case .desk: return 0.05
+        }
+    }
+
     /// Damping rate σ (1/s) of the porous layer; chosen as c / thickness so a layer is matched at its quarter-wave frequency.
     public var sigma: Double {
         switch self {
         case .acousticPanel: return 3500
         case .bassTrap: return 1200
         case .curtain: return 5200
+        case .sofa: return 2500
         default: return 0
         }
     }
@@ -48,6 +74,7 @@ public enum SimItemKind: String, CaseIterable, Identifiable {
         case .acousticPanel: return 0.10
         case .bassTrap: return 0.60 // leg length of the corner wedge
         case .curtain: return 0.04
+        case .sofa: return 0.8
         case .desk: return 0.6
         case .glassWindow: return 0.05
         }
@@ -58,6 +85,7 @@ public enum SimItemKind: String, CaseIterable, Identifiable {
         case .acousticPanel: return 1.0
         case .bassTrap: return 0.6
         case .curtain: return 1.5
+        case .sofa: return 1.8
         case .desk: return 1.2
         case .glassWindow: return 1.2
         }
@@ -105,15 +133,16 @@ public struct SimScene: Equatable {
     }
 
     /// Builds an item snapped to the nearest wall (panels, curtains, windows), corner (bass traps) or free (desk).
-    public func makeItem(_ kind: SimItemKind, near p: SIMD2<Double>) -> SimItem {
-        let t = kind.thickness, l = kind.length
+    public func makeItem(_ kind: SimItemKind, near p: SIMD2<Double>, thickness: Double? = nil) -> SimItem {
+        let t = thickness ?? kind.thickness, l = kind.length
         switch kind {
-        case .desk:
-            return SimItem(kind: kind, center: clamped(p, margin: 0.4), size: SIMD2(l, t))
+        case .desk, .sofa:
+            return SimItem(kind: kind, center: clamped(p, margin: 0.5), size: SIMD2(l, t))
         case .bassTrap:
             let cx = p.x < length / 2 ? 0.0 : length
             let cy = p.y < width / 2 ? 0.0 : width
-            return SimItem(kind: kind, center: SIMD2(cx, cy), size: SIMD2(kind.length, kind.length))
+            let leg = thickness ?? kind.length
+            return SimItem(kind: kind, center: SIMD2(cx, cy), size: SIMD2(leg, leg))
         default:
             let dLeft = p.x, dRight = length - p.x, dBottom = p.y, dTop = width - p.y
             let m = min(dLeft, dRight, dBottom, dTop)

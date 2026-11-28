@@ -131,6 +131,9 @@ struct LengthField: View {
                     .labelsHidden()
                     .accessibilityLabel("\(title) in \(useFeet ? "feet" : "meters")")
                 Text(useFeet ? "ft" : "m").foregroundStyle(.secondary)
+                Stepper("", value: Binding(get: { meters }, set: { meters = min(max($0, 1.0), 30) }), in: 1...30, step: useFeet ? 0.3048 : 0.1)
+                    .labelsHidden()
+                    .accessibilityLabel("Adjust \(title)")
             }
         }
     }

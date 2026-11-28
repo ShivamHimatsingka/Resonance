@@ -24,6 +24,19 @@ public struct BiquadCoefficients: Equatable {
             a2: (1 - alpha / a) / a0)
     }
 
+    public static func lowpass(frequency: Double, q: Double = 0.7071, sampleRate: Double) -> BiquadCoefficients {
+        let w0 = 2 * Double.pi * frequency / sampleRate
+        let alpha = sin(w0) / (2 * q)
+        let cosw = cos(w0)
+        let a0 = 1 + alpha
+        return BiquadCoefficients(
+            b0: ((1 - cosw) / 2) / a0,
+            b1: (1 - cosw) / a0,
+            b2: ((1 - cosw) / 2) / a0,
+            a1: (-2 * cosw) / a0,
+            a2: (1 - alpha) / a0)
+    }
+
     public static func highpass(frequency: Double, q: Double = 0.7071, sampleRate: Double) -> BiquadCoefficients {
         let w0 = 2 * Double.pi * frequency / sampleRate
         let alpha = sin(w0) / (2 * q)

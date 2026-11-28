@@ -7,12 +7,15 @@ public enum AuditionSource: Equatable {
     case pinkNoise
     case musicLoop
     case file(URL)
+    /// Pre-rendered A/B pair (current room vs treated room) at `sampleRate`, looped.
+    case room(current: [Float], treated: [Float], sampleRate: Double)
 
     public var label: String {
         switch self {
         case .pinkNoise: return "Pink noise"
         case .musicLoop: return "Strings, bass & drums"
         case .file(let u): return u.lastPathComponent
+        case .room: return "Room simulation"
         }
     }
 }
@@ -74,6 +77,8 @@ public final class AuditionEngine {
     private var pink = PinkNoiseGenerator()
     private var music: MusicLoop?
     private var fileSamples: [Float] = []
+    private var roomA: [Float] = []
+    private var roomB: [Float] = []
     private var filePosition = 0
     private var sampleRate = 48000.0
     private var dry = [Float](repeating: 0, count: 8192)
@@ -102,6 +107,11 @@ public final class AuditionEngine {
         case .pinkNoise: sourceKind = 0
         case .musicLoop: sourceKind = 1; music = MusicLoop(sampleRate: sampleRate)
         case .file(let url): sourceKind = 2; fileSamples = try AuditionEngine.loadMono(url: url, sampleRate: sampleRate); filePosition = 0
+        case .room(let a, let b, let rate):
+            sourceKind = 3
+            roomA = rate == sampleRate ? a : AuditionEngine.resampleFloat(a, from: rate, to: sampleRate)
+            roomB = rate == sampleRate ? b : AuditionEngine.resampleFloat(b, from: rate, to: sampleRate)
+            filePosition = 0
         }
         guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false) else { return }
         let n = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, list -> OSStatus in
@@ -142,6 +152,14 @@ public final class AuditionEngine {
 
     private func render(_ out: UnsafeMutablePointer<Float>, frames: Int) {
         let gain = Float(pow(10, levelDB / 20))
+        if sourceKind == 3 {
+            let n = max(1, min(roomA.count, roomB.count))
+            for i in 0..<frames {
+                dry[i] = roomA[filePosition % n] * gain * 2
+                wet[i] = roomB[filePosition % n] * gain * 2
+                filePosition = (filePosition + 1) % n
+            }
+        } else {
         dry.withUnsafeMutableBufferPointer { d in
             let base = d.baseAddress!
             switch sourceKind {
@@ -160,6 +178,7 @@ public final class AuditionEngine {
         _ = dry.withUnsafeBufferPointer { d in
             wet.withUnsafeMutableBufferPointer { w in eq.process(d.baseAddress!, w.baseAddress!, frames: frames) }
         }
+        }
         let target: Float = corrected ? 1 : 0
         let rate: Float = 1 / Float(sampleRate * 0.025)
         var localPeak: Float = 0
@@ -171,6 +190,17 @@ public final class AuditionEngine {
             localPeak = max(localPeak, abs(c))
         }
         if localPeak > peak { peak = localPeak }
+    }
+
+    static func resampleFloat(_ x: [Float], from: Double, to: Double) -> [Float] {
+        guard !x.isEmpty else { return x }
+        let n = Int(Double(x.count) * to / from)
+        return (0..<n).map { i in
+            let pos = Double(i) * from / to
+            let k = min(Int(pos), x.count - 1), k1 = min(k + 1, x.count - 1)
+            let f = Float(pos - Double(k))
+            return x[k] * (1 - f) + x[k1] * f
+        }
     }
 
     static func loadMono(url: URL, sampleRate: Double) throws -> [Float] {

@@ -32,6 +32,12 @@ struct ResultsView: View {
                         Banner(symbol: "exclamationmark.triangle.fill", text: "The linearity check suggests the microphone or system applied AGC or compression. Turn down the sweep level and make sure nothing else is playing; bass values are less trustworthy.")
                     }
                     metricGrid(a)
+                    HStack {
+                        Button("Open Visualizer & Hear It", systemImage: "cube.transparent") { model.step = .fix }.buttonStyle(.borderedProminent)
+                        Button("Estimate Room Size", systemImage: "ruler") { model.estimateRoomSize(); model.step = .setup }
+                    }
+                    GroupBox("How accurate is this? (checks on your measurement)") { trustList(a) }
+                    GroupBox("Prove the app itself is accurate") { selfTestBox }
                     GroupBox("Room modes (40–400 Hz)") { modesTable(a) }
                     GroupBox("Early reflections & flutter echo") { reflections(a) }
                 }
@@ -41,6 +47,46 @@ struct ResultsView: View {
             ContentUnavailableView("No results yet", systemImage: "chart.xyaxis.line",
                                    description: Text("Measure the room (or pick a virtual room) to see its acoustic diagnostics."))
         }
+    }
+
+    private func trustList(_ a: AnalysisResult) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(a.trust) { c in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: c.status == .good ? "checkmark.circle.fill" : (c.status == .caution ? "exclamationmark.triangle.fill" : "xmark.octagon.fill"))
+                        .foregroundStyle(c.status == .good ? Color.emerald : (c.status == .caution ? Color.amber : Color.crimson))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(c.title).font(.callout.weight(.medium))
+                        Text(c.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(c.title): \(c.status == .good ? "good" : (c.status == .caution ? "caution" : "poor")). \(c.detail)")
+            }
+            Text("The final proof is the Verify step: re-measure with the EQ applied and compare the real change with the predicted one.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var selfTestBox: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Runs the full pipeline (sweep → deconvolution → modes → RT60 → Auto-PEQ → verify) on a virtual room whose true modes and reverb time are known exactly, then shows the error.")
+                .font(.caption).foregroundStyle(.secondary)
+            Button(model.selfTestRunning ? "Running…" : "Run Accuracy Self-Test", systemImage: "checkmark.shield") { model.runSelfTest() }
+                .disabled(model.selfTestRunning)
+            if let r = model.selfTest {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                    GridRow { Text("Room"); Text(r.roomName) }
+                    GridRow { Text("Modes matched to theory"); Text("\(r.modesMatched) of \(r.modesFound), mean error \(String(format: "%.1f", r.meanFrequencyErrorHz)) Hz") }
+                    GridRow { Text("RT60"); Text(String(format: "measured %.2f s vs true %.2f s (%.1f %% error)", r.rt60Measured, r.rt60Truth, r.rt60ErrorPercent)) }
+                    GridRow { Text("Auto-PEQ"); Text(String(format: "%.0f %% less narrowband error, prediction off by %.1f dB", r.eqImprovementPercent, r.eqPredictionErrorDB)) }
+                    GridRow { Text("Verdict"); Text(r.passed ? "PASS: the analysis chain recovers known values" : "FAIL").foregroundStyle(r.passed ? Color.emerald : Color.crimson) }
+                }
+                .font(.callout.monospacedDigit())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func metricGrid(_ a: AnalysisResult) -> some View {
