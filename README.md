@@ -8,7 +8,7 @@ A/B it live, simulates treatments on a GPU wave model, and **proves the result b
 Zero dependencies · fully offline · ~4 MB app · macOS 14+ · Swift 5.10+
 
 ![Visualizer: materials palette, live wave simulation with treatments, predicted reverb and Hear this room](docs/visualizer.jpg)
-*Visualizer: pick materials, place them in the room, watch the pressure waves, see the predicted RT60 and listen to the result.*
+*Visualizer (3-D simulation, floor-plan slice): a 45 Hz tone excites the room's length mode: antinodes at both end walls, a null at the predicted centre line. Below: simulated bass response at the listener vs the measurement. Left: materials with their real absorption curves.*
 
 ![Results: room health, trust report and detected room modes](docs/results.jpg)
 *Results: health score, acoustic metrics, a trust report on the measurement, and detected modes matched to the room's theoretical modes (virtual bedroom shown).*
@@ -20,6 +20,22 @@ A mic/speaker response is smooth and broad; room modes are narrow. Resonance the
 - gates everything by per-band **SNR** and a **linearity self-test** (two sweeps 12 dB apart expose AGC/limiting),
 - averages up to 5 positions, and
 - **verifies** with a before/after re-measurement (same mic, same position, so the mic response cancels exactly).
+
+## The room visualizer is a real 3-D acoustic simulation
+A GPU finite-difference solver (staggered pressure/velocity scheme, Metal) runs your actual room: length × width × height, walls
+absorbing like your measured RT60, speakers and listener at their real positions and heights, and every material placed at its real
+height (panels at ear level, bass traps floor to ceiling, ceiling clouds, sofas, desks, windows).
+
+- **Absorbers are physical**: porous layers are modelled as equivalent fluids with friction on the air velocity, so thin panels do almost
+  nothing in the bass (velocity is ~0 at the wall) while 20 cm and deep corner traps work. The palette shows each material's real absorption
+  curve (125 Hz – 4 kHz) for the chosen thickness.
+- **Walls** use a locally-reacting admittance calibrated from the measured RT60 (random-incidence absorption → admittance).
+- **Views**: floor plan at any height or side cross-section at any position; live waves or a steady-tone *sound-level map* in dB that shows
+  where bass piles up and cancels.
+- **Simulated bass response at the listener**, bare room vs room with your materials, overlaid on your measurement.
+- **Validated by tests**: rigid-box modes match theory (within 2.5 Hz), wall absorption decays at the theoretical T60, the GPU kernels equal
+  the CPU reference (3·10⁻⁸), and the simulated bedroom's peaks (43.6, 87.2, 138.5, 216.7 Hz) match the measurement-side model.
+- Valid below about 700 Hz (6 cm grid); it is a bass/room-mode tool, not a ray tracer for highs.
 
 ## New in 1.1
 - **Visualizer** (sidebar step 4): labelled materials with absorption values, panel thickness, predicted RT60 before/after, and **Hear this room**: music rendered through your current room vs the room with your materials (A/B while it plays).

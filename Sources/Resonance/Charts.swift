@@ -218,3 +218,67 @@ struct VerificationChartView: View {
         .accessibilityValue(String(format: "Narrowband deviation improved by %.0f percent", v.improvementPercent))
     }
 }
+
+
+/// Bass response at the listener: simulated bare room vs simulated room with materials, plus the measurement.
+struct SimResponseChartView: View {
+    let current: FrequencyResponse?
+    let treated: FrequencyResponse?
+    let measured: FrequencyResponse?
+    let computing: Bool
+    var hasMaterials: Bool
+
+    private func rel(_ r: FrequencyResponse) -> [Double] {
+        let lo = FrequencyGrid.index(nearest: 60), hi = FrequencyGrid.index(nearest: 300)
+        let mean = r.db[lo...hi].reduce(0, +) / Double(hi - lo + 1)
+        return r.db.map { $0 - mean }
+    }
+
+    var body: some View {
+        let lo = 30.0, hi = 300.0
+        Chart {
+            if let m = measured {
+                let sm = m.smoothed(fraction: 12)
+                ForEach(points(sm.frequencies, rel(sm), lo: lo, hi: hi)) { p in
+                    LineMark(x: .value("Frequency (Hz)", p.f), y: .value("Level (dB)", p.v), series: .value("S", "Measured"))
+                        .foregroundStyle(by: .value("Series", "Your measurement"))
+                        .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+                }
+            }
+            if let c = current {
+                let sm = c.smoothed(fraction: 12)
+                ForEach(points(sm.frequencies, rel(sm), lo: lo, hi: hi)) { p in
+                    LineMark(x: .value("Frequency (Hz)", p.f), y: .value("Level (dB)", p.v), series: .value("S", "Sim"))
+                        .foregroundStyle(by: .value("Series", "Simulated: current room"))
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                }
+            }
+            if hasMaterials, let t = treated {
+                let sm = t.smoothed(fraction: 12)
+                ForEach(points(sm.frequencies, rel(sm), lo: lo, hi: hi)) { p in
+                    LineMark(x: .value("Frequency (Hz)", p.f), y: .value("Level (dB)", p.v), series: .value("S", "Treated"))
+                        .foregroundStyle(by: .value("Series", "Simulated: with materials"))
+                        .lineStyle(StrokeStyle(lineWidth: 2))
+                }
+            }
+        }
+        .chartForegroundStyleScale([
+            "Your measurement": Color.gray,
+            "Simulated: current room": Color.amber,
+            "Simulated: with materials": Color.emerald
+        ])
+        .chartXScale(domain: lo...hi, type: .log)
+        .chartYScale(domain: -24...18)
+        .chartXAxis {
+            AxisMarks(values: [30, 50, 80, 120, 200, 300]) { v in
+                AxisGridLine(); AxisTick()
+                AxisValueLabel { if let d = v.as(Double.self) { Text("\(Int(d))") } }
+            }
+        }
+        .chartYAxisLabel("dB at listener (relative)")
+        .chartLegend(position: .bottom, alignment: .leading)
+        .overlay(alignment: .topTrailing) { if computing { ProgressView().controlSize(.small).padding(6) } }
+        .accessibilityLabel("Simulated bass response at the listener")
+        .accessibilityValue(hasMaterials ? "Showing the current room and the room with your materials" : "Showing the current room")
+    }
+}

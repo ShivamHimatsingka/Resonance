@@ -1,9 +1,9 @@
 import Foundation
 import simd
 
-/// Things the user can place in the 2D plan-view sandbox.
+/// Things the user can place in the room sandbox.
 public enum SimItemKind: String, CaseIterable, Identifiable {
-    case acousticPanel, bassTrap, curtain, sofa, desk, glassWindow
+    case acousticPanel, bassTrap, curtain, sofa, ceilingCloud, desk, glassWindow
 
     public var id: String { rawValue }
 
@@ -13,265 +13,195 @@ public enum SimItemKind: String, CaseIterable, Identifiable {
         case .bassTrap: return "Corner bass trap"
         case .curtain: return "Heavy curtain"
         case .sofa: return "Sofa / soft furniture"
+        case .ceilingCloud: return "Ceiling cloud"
         case .desk: return "Desk / furniture"
         case .glassWindow: return "Glass window"
         }
     }
 
-    /// Nominal mid/high-frequency absorption coefficient of the material (reference values).
-    public var nominalAlpha: Double {
-        switch self {
-        case .acousticPanel: return 0.85
-        case .bassTrap: return 0.92
-        case .curtain: return 0.45
-        case .sofa: return 0.35
-        case .desk: return 0.05
-        case .glassWindow: return 0.02
-        }
-    }
-
-    /// Solid, rigid obstacles reflect; the others are lossy (porous) layers made of damped air cells.
-    /// Because they are real layers of finite thickness, their absorption is frequency dependent:
-    /// thin panels do very little at 100 Hz while thick corner traps still work.
+    /// Rigid obstacles reflect (a surface with a small admittance); everything else is a porous layer.
     public var isSolid: Bool { self == .desk || self == .glassWindow }
 
-    /// Short description shown next to the material in the visualizer.
-    public var blurb: String {
-        switch self {
-        case .acousticPanel: return "Absorbs mids/highs well; thin panels do little in the bass."
-        case .bassTrap: return "Thick corner absorber: the only one that really tames bass modes."
-        case .curtain: return "Light, thin: calms flutter echo and brightness, not bass."
-        case .sofa: return "Soft furniture absorbs mids/highs and a little bass."
-        case .desk: return "Hard furniture: reflects sound and changes the room's modes."
-        case .glassWindow: return "Reflective at high frequencies; slightly absorbs bass."
-        }
-    }
-
-    /// Absorption at low frequencies (< ~250 Hz) for a layer of the given thickness: porous absorbers only
-    /// work once they are a good fraction of a quarter wavelength thick.
-    public func lowFrequencyAlpha(thickness: Double) -> Double {
-        switch self {
-        case .acousticPanel, .curtain, .sofa: return nominalAlpha * min(1, pow(thickness / 0.25, 1.5))
-        case .bassTrap: return nominalAlpha * min(1, thickness / 0.35)
-        case .glassWindow: return 0.10
-        case .desk: return 0.05
-        }
-    }
-
-    /// Damping rate σ (1/s) of the porous layer; chosen as c / thickness so a layer is matched at its quarter-wave frequency.
+    /// Flow-resistance-like damping σ (1/s) of the porous layer (friction on air velocity).
     public var sigma: Double {
         switch self {
-        case .acousticPanel: return 3500
-        case .bassTrap: return 1200
-        case .curtain: return 5200
-        case .sofa: return 2500
+        case .acousticPanel: return 3500   // mineral-wool class
+        case .bassTrap: return 1000        // low-density, deep
+        case .curtain: return 12000
+        case .sofa: return 2000
+        case .ceilingCloud: return 3500
         default: return 0
         }
     }
 
-    public var thickness: Double {
+    /// Admittance β of solid obstacles.
+    public var solidBeta: Double { self == .glassWindow ? 0.06 : 0.03 }
+
+    /// Default layer thickness in metres (for bass traps: the wedge leg).
+    public var defaultThickness: Double {
         switch self {
         case .acousticPanel: return 0.10
-        case .bassTrap: return 0.60 // leg length of the corner wedge
+        case .bassTrap: return 0.70
         case .curtain: return 0.04
-        case .sofa: return 0.8
-        case .desk: return 0.6
+        case .sofa: return 0.80
+        case .ceilingCloud: return 0.10
+        case .desk: return 0.06
         case .glassWindow: return 0.05
         }
     }
 
-    public var length: Double {
+    /// Default length along the wall (x extent for free items).
+    public var defaultLength: Double {
         switch self {
         case .acousticPanel: return 1.0
         case .bassTrap: return 0.6
         case .curtain: return 1.5
         case .sofa: return 1.8
+        case .ceilingCloud: return 1.8
         case .desk: return 1.2
         case .glassWindow: return 1.2
         }
     }
+
+    public var blurb: String {
+        switch self {
+        case .acousticPanel: return "Mineral-wool panel at ear height. Absorbs mids/highs; thin ones do almost nothing in the bass."
+        case .bassTrap: return "Deep floor-to-ceiling corner absorber: the one that really tames bass modes."
+        case .curtain: return "Thin and light: calms brightness and flutter echo, not bass."
+        case .sofa: return "Deep soft furniture: absorbs mids/highs and some upper bass."
+        case .ceilingCloud: return "Absorber over the listening position: kills ceiling reflections."
+        case .desk: return "Hard desk top: reflects sound and shifts the room's modes."
+        case .glassWindow: return "Reflective glass: bounces highs, absorbs a little bass."
+        }
+    }
+
+    /// Effective absorber thickness seen by a wave: a corner wedge averages about half its leg.
+    public func effectiveThickness(_ thickness: Double) -> Double { self == .bassTrap ? 0.6 * thickness : thickness }
+
+    /// Normal-incidence absorption at `frequency` for a layer of the given thickness.
+    public func absorption(at frequency: Double, thickness: Double) -> Double {
+        switch self {
+        case .desk: return 4 * solidBeta / pow(1 + solidBeta, 2)
+        case .glassWindow: return frequency < 250 ? 0.10 : 0.03
+        default: return PorousLayerModel.absorption(frequency: frequency, thickness: effectiveThickness(thickness), sigma: sigma)
+        }
+    }
+
+    /// Mean absorption 500 Hz–2 kHz.
+    public func midAlpha(thickness: Double) -> Double {
+        switch self {
+        case .desk, .glassWindow: return absorption(at: 1000, thickness: thickness)
+        default: return PorousLayerModel.bandAlpha(thickness: effectiveThickness(thickness), sigma: sigma, from: 500, to: 2000)
+        }
+    }
+
+    /// Mean absorption 63–250 Hz: porous absorbers only work here once they are thick.
+    public func lowFrequencyAlpha(thickness: Double) -> Double {
+        switch self {
+        case .desk, .glassWindow: return absorption(at: 100, thickness: thickness)
+        default: return PorousLayerModel.bandAlpha(thickness: effectiveThickness(thickness), sigma: sigma, from: 63, to: 250)
+        }
+    }
+
+    /// Absorption at 1 kHz for the default thickness (headline number in the palette).
+    public var nominalAlpha: Double { midAlpha(thickness: defaultThickness) }
 }
 
 public struct SimItem: Identifiable, Equatable {
     public var id = UUID()
     public var kind: SimItemKind
-    /// Center in room coordinates (metres): x along the room length, y along the width.
+    /// Plan-view centre in room coordinates (metres): x along the room length, y along the width.
     public var center: SIMD2<Double>
-    /// Axis-aligned extent in metres (for bass traps, `x` is the wedge leg length).
+    /// Plan-view extent in metres (for bass traps, `x` is the wedge leg length).
     public var size: SIMD2<Double>
+    /// Vertical extent in metres above the floor.
+    public var z0: Double
+    public var z1: Double
 
-    public init(kind: SimItemKind, center: SIMD2<Double>, size: SIMD2<Double>) {
-        self.kind = kind; self.center = center; self.size = size
+    public init(kind: SimItemKind, center: SIMD2<Double>, size: SIMD2<Double>, z0: Double = 0, z1: Double = 2.5) {
+        self.kind = kind; self.center = center; self.size = size; self.z0 = z0; self.z1 = z1
+    }
+
+    /// Layer thickness used by the absorber model.
+    public var thickness: Double {
+        switch kind {
+        case .bassTrap: return size.x
+        case .ceilingCloud: return z1 - z0
+        case .sofa: return min(size.x, size.y)
+        default: return min(size.x, size.y)
+        }
     }
 }
 
 public struct SimScene: Equatable {
     public var length: Double
     public var width: Double
+    public var height: Double
     public var speakers: [SIMD2<Double>]
+    public var speakerHeight = 1.1
     public var listener: SIMD2<Double>
+    public var listenerHeight = 1.2
     public var items: [SimItem] = []
 
     public init(room: RoomDimensions) {
         length = room.length
         width = room.width
+        height = room.height
         speakers = [SIMD2(0.6, room.width * 0.3), SIMD2(0.6, room.width * 0.7)]
         listener = SIMD2(room.length * 0.62, room.width * 0.5)
     }
 
+    public var room: RoomDimensions { RoomDimensions(length: length, width: width, height: height) }
+
     public mutating func resize(to room: RoomDimensions) {
         let sx = room.length / length, sy = room.width / width
         length = room.length; width = room.width
+        let sz = room.height / height
+        height = room.height
         func scale(_ p: SIMD2<Double>) -> SIMD2<Double> { SIMD2(p.x * sx, p.y * sy) }
         speakers = speakers.map(scale)
         listener = scale(listener)
-        for i in items.indices { items[i].center = scale(items[i].center) }
+        speakerHeight = min(speakerHeight, room.height - 0.1)
+        listenerHeight = min(listenerHeight, room.height - 0.1)
+        for i in items.indices {
+            items[i].center = scale(items[i].center)
+            items[i].z0 *= sz; items[i].z1 *= sz
+        }
     }
 
     public func clamped(_ p: SIMD2<Double>, margin: Double = 0.15) -> SIMD2<Double> {
         SIMD2(min(max(p.x, margin), length - margin), min(max(p.y, margin), width - margin))
     }
 
-    /// Builds an item snapped to the nearest wall (panels, curtains, windows), corner (bass traps) or free (desk).
+    /// Builds an item snapped to the nearest wall (panels, curtains, windows), a corner (bass traps),
+    /// the ceiling (clouds) or placed freely (furniture), at a sensible height.
     public func makeItem(_ kind: SimItemKind, near p: SIMD2<Double>, thickness: Double? = nil) -> SimItem {
-        let t = thickness ?? kind.thickness, l = kind.length
+        let t = thickness ?? kind.defaultThickness, l = kind.defaultLength
+        let h = height
         switch kind {
-        case .desk, .sofa:
-            return SimItem(kind: kind, center: clamped(p, margin: 0.5), size: SIMD2(l, t))
+        case .desk:
+            return SimItem(kind: kind, center: clamped(p, margin: 0.6), size: SIMD2(l, 0.6), z0: 0.70, z1: 0.70 + t)
+        case .sofa:
+            return SimItem(kind: kind, center: clamped(p, margin: 0.9), size: SIMD2(l, kind.defaultThickness), z0: 0, z1: min(0.85, h))
+        case .ceilingCloud:
+            return SimItem(kind: kind, center: clamped(p, margin: 0.9), size: SIMD2(l, 1.2), z0: h - t, z1: h)
         case .bassTrap:
             let cx = p.x < length / 2 ? 0.0 : length
             let cy = p.y < width / 2 ? 0.0 : width
-            let leg = thickness ?? kind.length
-            return SimItem(kind: kind, center: SIMD2(cx, cy), size: SIMD2(leg, leg))
+            let leg = thickness ?? kind.defaultLength
+            return SimItem(kind: kind, center: SIMD2(cx, cy), size: SIMD2(leg, leg), z0: 0, z1: h)
         default:
+            let (z0, z1): (Double, Double) = kind == .curtain ? (0.1, max(h - 0.2, 0.5)) : (min(0.8, h - 0.5), min(2.0, h))
             let dLeft = p.x, dRight = length - p.x, dBottom = p.y, dTop = width - p.y
             let m = min(dLeft, dRight, dBottom, dTop)
-            if m == dLeft { return SimItem(kind: kind, center: SIMD2(t / 2, min(max(p.y, l / 2), width - l / 2)), size: SIMD2(t, l)) }
-            if m == dRight { return SimItem(kind: kind, center: SIMD2(length - t / 2, min(max(p.y, l / 2), width - l / 2)), size: SIMD2(t, l)) }
-            if m == dBottom { return SimItem(kind: kind, center: SIMD2(min(max(p.x, l / 2), length - l / 2), t / 2), size: SIMD2(l, t)) }
-            return SimItem(kind: kind, center: SIMD2(min(max(p.x, l / 2), length - l / 2), width - t / 2), size: SIMD2(l, t))
+            if m == dLeft { return SimItem(kind: kind, center: SIMD2(t / 2, min(max(p.y, l / 2), width - l / 2)), size: SIMD2(t, l), z0: z0, z1: z1) }
+            if m == dRight { return SimItem(kind: kind, center: SIMD2(length - t / 2, min(max(p.y, l / 2), width - l / 2)), size: SIMD2(t, l), z0: z0, z1: z1) }
+            if m == dBottom { return SimItem(kind: kind, center: SIMD2(min(max(p.x, l / 2), length - l / 2), t / 2), size: SIMD2(l, t), z0: z0, z1: z1) }
+            return SimItem(kind: kind, center: SIMD2(min(max(p.x, l / 2), length - l / 2), width - t / 2), size: SIMD2(l, t), z0: z0, z1: z1)
         }
     }
 
     public mutating func add(_ item: SimItem) { items.append(item) }
-}
-
-/// Rasterised scene: per-cell solid flag and porous damping rate σ.
-public struct SimGrid {
-    public static let wallCells = 3
-    public let n: Int
-    public let dx: Double
-    public let originX: Int
-    public let originY: Int
-    public let cellsX: Int
-    public let cellsY: Int
-    public var solid: [Float]
-    public var sigma: [Float]
-
-    /// Boundary absorption of the room walls (drywall α ≈ 0.04) expressed as a thin damped layer.
-    static let wallSigma: Float = 2000 * 0.04
-
-    public init(scene: SimScene, size n: Int) {
-        self.n = n
-        let usable = n - 2 * (SimGrid.wallCells + 2)
-        dx = max(scene.length, scene.width) / Double(usable)
-        cellsX = Int((scene.length / dx).rounded())
-        cellsY = Int((scene.width / dx).rounded())
-        originX = (n - cellsX) / 2
-        originY = (n - cellsY) / 2
-        solid = [Float](repeating: 1, count: n * n)
-        sigma = [Float](repeating: 0, count: n * n)
-        for y in originY..<(originY + cellsY) {
-            for x in originX..<(originX + cellsX) { solid[y * n + x] = 0 }
-        }
-        // Wall-adjacent air cells carry the drywall absorption.
-        for y in originY..<(originY + cellsY) {
-            for x in originX..<(originX + cellsX) where x == originX || y == originY || x == originX + cellsX - 1 || y == originY + cellsY - 1 {
-                sigma[y * n + x] = SimGrid.wallSigma
-            }
-        }
-        for item in scene.items { rasterize(item) }
-    }
-
-    public func cell(for p: SIMD2<Double>) -> SIMD2<Int> {
-        SIMD2(originX + Int((p.x / dx).rounded()), originY + Int((p.y / dx).rounded()))
-    }
-
-    private mutating func rasterize(_ item: SimItem) {
-        func fill(_ x: Int, _ y: Int) {
-            guard x >= originX, x < originX + cellsX, y >= originY, y < originY + cellsY else { return }
-            if item.kind.isSolid {
-                solid[y * n + x] = 1
-                sigma[y * n + x] = 0
-            } else if solid[y * n + x] == 0 {
-                sigma[y * n + x] = max(sigma[y * n + x], Float(item.kind.sigma))
-            }
-        }
-        if item.kind == .bassTrap {
-            let cx = item.center.x < Double(cellsX) * dx / 2 ? 0.0 : Double(cellsX) * dx
-            let cy = item.center.y < Double(cellsY) * dx / 2 ? 0.0 : Double(cellsY) * dx
-            let leg = item.size.x
-            for y in originY..<(originY + cellsY) {
-                for x in originX..<(originX + cellsX) {
-                    let px = Double(x - originX) * dx, py = Double(y - originY) * dx
-                    if abs(px - cx) + abs(py - cy) <= leg { fill(x, y) }
-                }
-            }
-            return
-        }
-        let x0 = originX + Int(((item.center.x - item.size.x / 2) / dx).rounded())
-        let x1 = originX + Int(((item.center.x + item.size.x / 2) / dx).rounded())
-        let y0 = originY + Int(((item.center.y - item.size.y / 2) / dx).rounded())
-        let y1 = originY + Int(((item.center.y + item.size.y / 2) / dx).rounded())
-        for y in y0..<max(y1, y0 + 1) {
-            for x in x0..<max(x1, x0 + 1) { fill(x, y) }
-        }
-    }
-}
-
-/// CPU reference implementation of the same FDTD update the Metal kernel performs. It is used by the
-/// tests to validate stability, boundary behaviour and mode frequencies against theory.
-public final class FDTDReference {
-    public let grid: SimGrid
-    public let lambda2: Float = 0.45
-    public let dt: Double
-    private var prev: [Float]
-    private var cur: [Float]
-    private var next: [Float]
-
-    public init(grid: SimGrid) {
-        self.grid = grid
-        self.dt = (0.45).squareRoot() * grid.dx / Acoustics.speedOfSound
-        let count = grid.n * grid.n
-        prev = [Float](repeating: 0, count: count)
-        cur = prev
-        next = prev
-    }
-
-    public func pressure(at cell: SIMD2<Int>) -> Float { cur[cell.y * grid.n + cell.x] }
-
-    public var totalEnergy: Double {
-        var s = 0.0
-        for v in cur { s += Double(v) * Double(v) }
-        return s
-    }
-
-    public func step(source: Float = 0, at src: SIMD2<Int>? = nil) {
-        let n = grid.n
-        for y in 1..<(n - 1) {
-            for x in 1..<(n - 1) {
-                let i = y * n + x
-                if grid.solid[i] > 0.5 { next[i] = 0; continue }
-                let c = cur[i]
-                @inline(__always) func nb(_ j: Int) -> Float { grid.solid[j] > 0.5 ? c : cur[j] }
-                let lap = nb(i + 1) + nb(i - 1) + nb(i + n) + nb(i - n) - 4 * c
-                let sd = 0.5 * grid.sigma[i] * Float(dt)
-                next[i] = (2 * c - prev[i] * (1 - sd) + lambda2 * lap) / (1 + sd)
-            }
-        }
-        if let s = src { next[s.y * n + s.x] += source }
-        (prev, cur, next) = (cur, next, prev)
-    }
 }
 
 /// Converts a diagnostic hint into concrete treatments for the sandbox ("Preview Panel Placement").

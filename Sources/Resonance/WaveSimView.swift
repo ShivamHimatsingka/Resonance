@@ -18,7 +18,7 @@ struct MetalWaveView: NSViewRepresentable {
     }
 }
 
-/// Live Metal wave sandbox with draggable speakers/listener, treatment tools and ray/node overlays.
+/// Live 3-D room simulation seen as a slice (top or side), with draggable speakers/listener and materials.
 struct WaveSimView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,7 +31,7 @@ struct WaveSimView: View {
     var body: some View {
         if let sim = model.sim {
             VStack(alignment: .leading, spacing: 8) {
-                toolPalette(sim)
+                controlBar(sim)
                 GeometryReader { geo in
                     ZStack {
                         MetalWaveView(controller: sim, reduceMotion: reduceMotion)
@@ -44,22 +44,22 @@ struct WaveSimView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.08)))
                 }
-                .aspectRatio(sim.aspectRatio, contentMode: .fit)
+                .aspectRatio(model.sliceMode == .top ? model.scene.length / model.scene.width : model.scene.length / model.scene.height, contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Room acoustic wave simulation, top-down view")
+                .accessibilityLabel("Room acoustic simulation, \(model.sliceMode == .top ? "top-down" : "side") slice")
                 .accessibilityValue(accessibilitySummary)
                 .accessibilityAddTraits(.allowsDirectInteraction)
-
+                legend(sim)
             }
             .onAppear {
                 if reduceMotion {
-                    sim.displayMode = .steadyState
+                    model.displayMode = .levelMap
                     if model.excitedMode == nil { model.exciteMode(model.analysis?.modes.first?.frequency ?? 100) }
                 }
             }
         } else {
-            ContentUnavailableView("Metal is not available", systemImage: "cpu", description: Text("The wave simulator needs a Metal-capable GPU."))
+            ContentUnavailableView("Metal is not available", systemImage: "cpu", description: Text("The room simulator needs a Metal-capable GPU."))
         }
     }
 
@@ -69,67 +69,72 @@ struct WaveSimView: View {
         return "\(items) treatment item\(items == 1 ? "" : "s") placed. \(tone) Listener at \(model.formatLength(model.scene.listener.x)) from the front wall."
     }
 
-    // MARK: Tool palette
+    // MARK: Controls and legend
 
-    private func toolPalette(_ sim: WaveSimulationController) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 4) {
-                Menu {
-                    Button("Pulses (show wavefronts)") { model.exciteMode(nil) }
-                    if let a = model.analysis {
-                        Divider()
-                        ForEach(a.modes.prefix(8)) { m in
-                            Button(String(format: "%.0f Hz mode (+%.1f dB)", m.frequency, m.prominenceDB)) { model.exciteMode(m.frequency) }
-                        }
-                    }
+    private func controlBar(_ sim: WaveSimulationController) -> some View {
+        HStack(spacing: 12) {
+            Menu {
+                Button("Pulses (show wavefronts)") { model.exciteMode(nil) }
+                if let a = model.analysis {
                     Divider()
-                    ForEach([45.0, 60.0, 80.0, 100.0, 128.0, 160.0, 200.0], id: \.self) { f in
-                        Button(String(format: "Tone %.0f Hz", f)) { model.exciteMode(f) }
+                    ForEach(a.modes.prefix(8)) { m in
+                        Button(String(format: "%.0f Hz mode (+%.1f dB)", m.frequency, m.prominenceDB)) { model.exciteMode(m.frequency) }
                     }
-                } label: {
-                    Label(model.excitedMode.map { String(format: "%.0f Hz", $0) } ?? "Excite Mode", systemImage: "waveform.path.ecg")
                 }
-                .menuStyle(.borderlessButton).fixedSize()
-                .help("Drive the speakers at a detected room-mode frequency to reveal antinodes (red) and nulls (dark)")
-                Button { model.clearTreatments(undo: undo) } label: { Image(systemName: "trash") }
-                    .buttonStyle(.bordered)
-                    .disabled(model.scene.items.isEmpty)
-                    .help("Clear Treatments")
-                    .accessibilityLabel("Clear Treatments")
-            }
-            .padding(6)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-
-            HStack(spacing: 10) {
-                Toggle("Reflection paths", isOn: $model.showRays).toggleStyle(.checkbox)
-                Picker("Display", selection: Binding(get: { sim.displayMode.rawValue }, set: { sim.displayMode = WaveDisplayMode(rawValue: $0) ?? .live; objectWillChange() })) {
-                    Text("Live").tag(0)
-                    Text("Heatmap").tag(1)
+                Divider()
+                ForEach([45.0, 60.0, 80.0, 100.0, 128.0, 160.0, 200.0], id: \.self) { f in
+                    Button(String(format: "Tone %.0f Hz", f)) { model.exciteMode(f) }
                 }
-                .pickerStyle(.segmented).frame(width: 150).labelsHidden()
-                .accessibilityLabel("Display mode")
-                Text("Speed").font(.caption)
-                Slider(value: $model.stepsPerFrame, in: 20...300).frame(width: 90)
-                    .accessibilityLabel("Simulation speed")
-                Text("Brightness").font(.caption)
-                Slider(value: $model.brightness, in: 0.3...3).frame(width: 70)
-                    .accessibilityLabel("Simulation brightness")
-                Text(String(format: "×%.2f real time", sim.timeScale)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            } label: {
+                Label(model.excitedMode.map { String(format: "%.0f Hz tone", $0) } ?? "Pulses", systemImage: "waveform.path.ecg")
             }
-            .font(.caption)
-            .padding(6)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("Drive the speakers with a pulse, or with a steady tone at a room-mode frequency to see where sound piles up and cancels")
+            Toggle("Reflection paths", isOn: $model.showRays).toggleStyle(.checkbox).fixedSize()
+            Spacer(minLength: 0)
+            Text("Speed").font(.caption)
+            Slider(value: $model.stepsPerFrame, in: 20...200).frame(width: 80)
+                .accessibilityLabel("Simulation speed")
+            Text(String(format: "×%.2f real time", sim.timeScale)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .font(.caption)
+    }
 
-            Text("Illustrative 2D model: not a prediction of your room")
+    private func legend(_ sim: WaveSimulationController) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if model.displayMode == .levelMap {
+                HStack(spacing: 8) {
+                    Text("quiet (−40 dB)").font(.caption2).foregroundStyle(.secondary)
+                    LinearGradient(colors: [Color.obsidian, Color(red: 0.1, green: 0.25, blue: 0.95), Color.electricCyan, Color.amber, Color.crimson],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(height: 8).clipShape(Capsule())
+                    Text("loudest spot").font(.caption2).foregroundStyle(.secondary)
+                }
+                .accessibilityHidden(true)
+                Text("Sound level of the steady tone across the room. Red = pressure antinodes where bass builds up; dark = nulls.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    Text("rarefaction").font(.caption2).foregroundStyle(.secondary)
+                    LinearGradient(colors: [Color.electricCyan, Color(red: 0.1, green: 0.25, blue: 0.95), Color.obsidian, Color.amber, Color.crimson],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(height: 8).clipShape(Capsule())
+                    Text("compression").font(.caption2).foregroundStyle(.secondary)
+                }
+                .accessibilityHidden(true)
+            }
+            Text(String(format: "3-D acoustic model, %.1f cm grid, valid below ≈ %.0f Hz. Walls absorb like your measured room; materials use a physical absorber model. Speakers and listener are %@ high.",
+                        model.simGridDX * 100, model.simMaxFrequency, model.formatLength(model.scene.speakerHeight)))
                 .font(.caption2).foregroundStyle(.secondary)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.regularMaterial, in: Capsule())
         }
     }
 
-    private func objectWillChange() { model.objectWillChange.send() }
-
     // MARK: Gestures
+
+    private func plane(_ p: SIMD3<Double>) -> SIMD2<Double> { model.sliceMode == .top ? SIMD2(p.x, p.y) : SIMD2(p.x, p.z) }
+
+    private func speaker3D(_ i: Int) -> SIMD3<Double> { SIMD3(model.scene.speakers[i].x, model.scene.speakers[i].y, model.scene.speakerHeight) }
+    private var listener3D: SIMD3<Double> { SIMD3(model.scene.listener.x, model.scene.listener.y, model.scene.listenerHeight) }
 
     private func drag(_ sim: WaveSimulationController, size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
@@ -140,16 +145,26 @@ struct WaveSimView: View {
                     let sp = roomPoint(value.startLocation, size, sim)
                     switch model.tool {
                     case .moveSpeakers:
-                        let nearest = model.scene.speakers.enumerated().min { simd_distance($0.element, sp) < simd_distance($1.element, sp) }
-                        if let n = nearest, simd_distance(n.element, sp) < 0.8 { dragTarget = .speaker(n.offset) }
+                        let nearest = model.scene.speakers.indices.min { simd_distance(plane(speaker3D($0)), sp) < simd_distance(plane(speaker3D($1)), sp) }
+                        if let n = nearest, simd_distance(plane(speaker3D(n)), sp) < 0.8 { dragTarget = .speaker(n) }
                     case .moveListener:
-                        if simd_distance(model.scene.listener, sp) < 0.8 { dragTarget = .listener }
+                        if simd_distance(plane(listener3D), sp) < 0.8 { dragTarget = .listener }
                     default: break
                     }
                 }
                 switch dragTarget {
-                case .speaker(let i): model.scene.speakers[i] = model.scene.clamped(p)
-                case .listener: model.scene.listener = model.scene.clamped(p)
+                case .speaker(let i):
+                    if model.sliceMode == .top { model.scene.speakers[i] = model.scene.clamped(p) }
+                    else {
+                        model.scene.speakers[i].x = min(max(p.x, 0.15), model.scene.length - 0.15)
+                        model.scene.speakerHeight = min(max(p.y, 0.15), model.scene.height - 0.15)
+                    }
+                case .listener:
+                    if model.sliceMode == .top { model.scene.listener = model.scene.clamped(p) }
+                    else {
+                        model.scene.listener.x = min(max(p.x, 0.15), model.scene.length - 0.15)
+                        model.scene.listenerHeight = min(max(p.y, 0.15), model.scene.height - 0.15)
+                    }
                 case nil: break
                 }
             }
@@ -157,7 +172,7 @@ struct WaveSimView: View {
                 defer { dragTarget = nil; dragStart = nil }
                 let moved = hypot(value.location.x - value.startLocation.x, value.location.y - value.startLocation.y)
                 if dragTarget != nil { sim.resetField(); return }
-                if moved < 6, let kind = model.tool.itemKind {
+                if moved < 6, model.sliceMode == .top, let kind = model.tool.itemKind {
                     model.place(kind, near: roomPoint(value.location, size, sim), undo: undo)
                 }
             }
@@ -175,29 +190,32 @@ struct WaveSimView: View {
             return CGPoint(x: n.x * size.width, y: n.y * size.height)
         }
         let scene = model.scene
+        let slice = sim.slicePosition
+        let top = model.sliceMode == .top
 
-        // Nodal lines for the excited mode when it matches a predicted axial/tangential mode.
-        if let f = model.excitedMode, let m = RoomModeCalculator.match(frequency: f, in: RoomModeCalculator.predictedModes(room: model.room)) {
+        // Nodal planes of the excited mode, when it matches a predicted mode.
+        if let f = model.excitedMode,
+           let m = RoomModeCalculator.predictedModes(room: model.room).first(where: { abs($0.frequency - f) < 2 }) {
             var path = Path()
-            if m.nx > 0 {
-                for k in 0..<m.nx {
-                    let x = (Double(k) + 0.5) * scene.length / Double(m.nx)
-                    path.move(to: pt(SIMD2(x, 0))); path.addLine(to: pt(SIMD2(x, scene.width)))
-                }
-            }
-            if m.ny > 0 {
-                for k in 0..<m.ny {
-                    let y = (Double(k) + 0.5) * scene.width / Double(m.ny)
-                    path.move(to: pt(SIMD2(0, y))); path.addLine(to: pt(SIMD2(scene.length, y)))
-                }
-            }
+            if m.nx > 0 { for k in 0..<m.nx {
+                let x = (Double(k) + 0.5) * scene.length / Double(m.nx)
+                path.move(to: pt(top ? SIMD2(x, 0) : SIMD2(x, 0))); path.addLine(to: pt(top ? SIMD2(x, scene.width) : SIMD2(x, scene.height)))
+            } }
+            if top, m.ny > 0 { for k in 0..<m.ny {
+                let y = (Double(k) + 0.5) * scene.width / Double(m.ny)
+                path.move(to: pt(SIMD2(0, y))); path.addLine(to: pt(SIMD2(scene.length, y)))
+            } }
+            if !top, m.nz > 0 { for k in 0..<m.nz {
+                let z = (Double(k) + 0.5) * scene.height / Double(m.nz)
+                path.move(to: pt(SIMD2(0, z))); path.addLine(to: pt(SIMD2(scene.length, z)))
+            } }
             ctx.stroke(path, with: .color(.white.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
-            let label = Text("predicted nodes \(m.kind.rawValue.lowercased()) \(m.label)").font(.caption2).foregroundStyle(.white.opacity(0.7))
-            ctx.draw(label, at: CGPoint(x: size.width / 2, y: size.height - 10))
+            ctx.draw(Text("predicted nodes: \(m.kind.rawValue.lowercased()) \(m.label)").font(.caption2).foregroundStyle(.white.opacity(0.75)),
+                     at: CGPoint(x: size.width / 2, y: size.height - 10))
         }
 
-        // Reflection ray paths (direct + first-order wall reflections).
-        if model.showRays {
+        // Reflection paths (top view only: the plan is where first reflections are placed).
+        if model.showRays && top {
             let l = scene.listener
             for s in scene.speakers {
                 var direct = Path(); direct.move(to: pt(s)); direct.addLine(to: pt(l))
@@ -209,7 +227,6 @@ struct WaveSimView: View {
                     (SIMD2(s.x, 2 * scene.width - s.y), SIMD2(0, scene.width), SIMD2(1, 0))
                 ]
                 for (img, origin, dir) in images {
-                    // Intersect segment img→listener with the wall line origin + t·dir.
                     let d = l - img
                     let denom = d.x * dir.y - d.y * dir.x
                     guard abs(denom) > 1e-9 else { continue }
@@ -224,78 +241,38 @@ struct WaveSimView: View {
             }
         }
 
-        // Treatment outlines.
+        // Treatment outlines for the items the slice plane cuts through.
         for item in scene.items {
-            let a = pt(item.center - item.size / 2), b = pt(item.center + item.size / 2)
-            let rect = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
-            if item.kind == .bassTrap {
-                let c = pt(item.center)
-                ctx.draw(Text("bass trap").font(.system(size: 8)).foregroundStyle(.white.opacity(0.8)), at: CGPoint(x: c.x + (c.x < size.width / 2 ? 28 : -28), y: c.y + (c.y < size.height / 2 ? 14 : -14)))
+            let inPlane = top ? (item.z0 <= slice && slice <= item.z1)
+                              : (slice >= item.center.y - item.size.y / 2 - 0.05 && slice <= item.center.y + item.size.y / 2 + 0.05)
+            let a: SIMD2<Double>, b: SIMD2<Double>
+            if top {
+                a = SIMD2(item.center.x - item.size.x / 2, item.center.y - item.size.y / 2)
+                b = SIMD2(item.center.x + item.size.x / 2, item.center.y + item.size.y / 2)
             } else {
-                ctx.stroke(Path(roundedRect: rect.insetBy(dx: -1, dy: -1), cornerRadius: 2), with: .color(.white.opacity(0.55)), lineWidth: 0.8)
+                a = SIMD2(item.center.x - item.size.x / 2, item.z0); b = SIMD2(item.center.x + item.size.x / 2, item.z1)
+            }
+            let pa = pt(a), pb = pt(b)
+            let rect = CGRect(x: min(pa.x, pb.x), y: min(pa.y, pb.y), width: abs(pb.x - pa.x), height: abs(pb.y - pa.y))
+            let style = StrokeStyle(lineWidth: 0.9, dash: inPlane ? [] : [3, 3])
+            ctx.stroke(Path(roundedRect: rect.insetBy(dx: -1, dy: -1), cornerRadius: 2), with: .color(.white.opacity(inPlane ? 0.6 : 0.25)), style: style)
+            if inPlane {
+                ctx.draw(Text(item.kind.title).font(.system(size: 8)).foregroundStyle(.white.opacity(0.85)), at: CGPoint(x: rect.midX, y: rect.midY))
             }
         }
 
-        // Speakers and listener.
-        for (i, s) in scene.speakers.enumerated() {
-            let c = pt(s)
-            ctx.fill(Path(ellipseIn: CGRect(x: c.x - 9, y: c.y - 9, width: 18, height: 18)), with: .color(Color.electricCyan))
-            ctx.draw(Text(i == 0 ? "L" : "R").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.obsidian), at: c)
+        // Speakers and listener (faded when they are not in the slice plane).
+        func marker(_ p3: SIMD3<Double>, _ symbol: String, _ fill: Color, _ labelColor: Color) {
+            let inPlane = top ? abs(p3.z - slice) < 0.45 : abs(p3.y - slice) < 0.5
+            let c = pt(plane(p3))
+            let r: CGFloat = 9
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)), with: .color(fill.opacity(inPlane ? 1 : 0.35)))
+            ctx.draw(Text(symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(labelColor), at: c)
         }
-        let lc = pt(scene.listener)
-        ctx.fill(Path(ellipseIn: CGRect(x: lc.x - 10, y: lc.y - 10, width: 20, height: 20)), with: .color(.white))
+        for i in scene.speakers.indices { marker(speaker3D(i), i == 0 ? "L" : "R", Color.electricCyan, Color.obsidian) }
+        let lc = pt(plane(listener3D))
+        let inPlane = top ? abs(scene.listenerHeight - slice) < 0.45 : abs(scene.listener.y - slice) < 0.5
+        ctx.fill(Path(ellipseIn: CGRect(x: lc.x - 10, y: lc.y - 10, width: 20, height: 20)), with: .color(.white.opacity(inPlane ? 1 : 0.35)))
         ctx.draw(Text(Image(systemName: "laptopcomputer")).font(.system(size: 11)).foregroundStyle(Color.obsidian), at: lc)
-    }
-}
-
-struct VerifyView: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Verify the correction").font(.title2.weight(.semibold))
-                Text("Re-measure at the same position with the Auto-PEQ filters applied to the sweep. The microphone's own response cancels exactly in the difference, so this is the one result that needs no calibration.")
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Picker("Position", selection: $model.verifyPosition) {
-                        ForEach(Array(model.records.enumerated()), id: \.offset) { i, r in Text(r.label).tag(i) }
-                    }
-                    .frame(width: 220)
-                    Button("Verify with EQ Active", systemImage: "checkmark.seal") { model.verify() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.isBusy || model.solution == nil || model.filters.filter { $0.enabled }.isEmpty)
-                    if model.isBusy { ProgressView().controlSize(.small) }
-                }
-                if model.mode != .demo {
-                    Banner(symbol: "laptopcomputer", text: "Put the Mac back exactly where it was for the position you selected, and leave the system volume unchanged.", tint: .electricCyan)
-                }
-                if let v = model.verification {
-                    HStack(spacing: 10) {
-                        MetricCard(title: "Narrowband deviation", value: String(format: "%.1f → %.1f dB", v.rmsBefore, v.rmsAfter), caption: "RMS above baseline, 40–500 Hz")
-                        MetricCard(title: "Improvement", value: String(format: "%.0f %%", v.improvementPercent),
-                                   caption: "Measured, not predicted", tint: v.improvementPercent > 25 ? .emerald : .amber)
-                        MetricCard(title: "Prediction error", value: String(format: "%.1f dB", v.predictionErrorRMS), caption: "Measured vs predicted change")
-                    }
-                    VerificationChartView(v: v).frame(height: 300)
-                    GroupBox("Per mode") {
-                        Table(v.modes) {
-                            TableColumn("Mode") { m in Text(String(format: "%.0f Hz", m.frequency)).monospacedDigit() }
-                            TableColumn("Before") { m in Text(String(format: "+%.1f dB", m.before)).monospacedDigit() }
-                            TableColumn("After") { m in Text(String(format: "+%.1f dB", m.after)).monospacedDigit() }
-                            TableColumn("Change") { m in
-                                Text(String(format: "%+.1f dB", -m.improvement)).monospacedDigit()
-                                    .foregroundStyle(m.improvement > 0.5 ? Color.emerald : Color.secondary)
-                            }
-                        }
-                        .frame(height: min(CGFloat(v.modes.count) * 28 + 40, 260))
-                    }
-                } else {
-                    ContentUnavailableView("Not verified yet", systemImage: "checkmark.seal",
-                                           description: Text("Run the verification to see the measured before/after result."))
-                }
-            }
-            .padding(20)
-        }
     }
 }

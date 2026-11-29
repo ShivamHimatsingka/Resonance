@@ -37,6 +37,7 @@ enum SimTool: String, CaseIterable, Identifiable {
     case bassTrap = "Place Corner Bass Trap"
     case curtain = "Place Heavy Curtain"
     case sofa = "Place Sofa / Soft Furniture"
+    case cloud = "Place Ceiling Cloud"
     case desk = "Place Desk / Furniture"
     case window = "Place Glass Window"
 
@@ -49,6 +50,7 @@ enum SimTool: String, CaseIterable, Identifiable {
         case .bassTrap: return "triangle"
         case .curtain: return "curtains.closed"
         case .sofa: return "sofa"
+        case .cloud: return "square.dashed"
         case .desk: return "table.furniture"
         case .window: return "rectangle.split.2x1"
         }
@@ -59,6 +61,7 @@ enum SimTool: String, CaseIterable, Identifiable {
         case .bassTrap: return .bassTrap
         case .curtain: return .curtain
         case .sofa: return .sofa
+        case .cloud: return .ceilingCloud
         case .desk: return .desk
         case .window: return .glassWindow
         default: return nil
@@ -102,7 +105,12 @@ final class AppModel: ObservableObject {
 
     // Results
     @Published var records: [MeasurementRecord] = []
-    @Published var analysis: AnalysisResult?
+    @Published var analysis: AnalysisResult? {
+        didSet {
+            sim?.baseAlpha = simBaseAlpha
+            scheduleSimResponse()
+        }
+    }
     @Published var solution: PEQSolution?
     @Published var filters: [PEQFilter] = []
     @Published var verification: VerificationResult?
@@ -129,8 +137,22 @@ final class AppModel: ObservableObject {
     private var meterTimer: Timer?
 
     // Simulator
-    @Published var scene: SimScene { didSet { sim?.scene = scene; if roomSimBuffers != nil { roomSimStale = true } } }
+    @Published var scene: SimScene {
+        didSet {
+            sim?.scene = scene
+            if roomSimBuffers != nil { roomSimStale = true }
+            scheduleSimResponse()
+        }
+    }
+    @Published var sliceMode: WaveSliceMode = .top { didSet { sim?.sliceMode = sliceMode } }
+    @Published var sliceFraction = 0.5 { didSet { sim?.sliceFraction = sliceFraction } }
+    @Published var displayMode: WaveDisplayMode = .live { didSet { sim?.displayMode = displayMode } }
+    @Published var simCurrent: FrequencyResponse?
+    @Published var simTreated: FrequencyResponse?
+    @Published var simComputing = false
+    private var simTask: Task<Void, Never>?
     @Published var materialThickness = 0.10
+    @Published var trapLeg = 0.70
     // Room sound simulation
     @Published var roomSimRendering = false
     @Published var roomSimPlaying = false
@@ -146,8 +168,6 @@ final class AppModel: ObservableObject {
     @Published var excitedMode: Double?
     @Published var showRays = true
     @Published var stepsPerFrame = 90.0 { didSet { sim?.stepsPerFrame = Int(stepsPerFrame) } }
-    @AppStorage("simGrid") var simGrid = 256
-    @Published var brightness = 1.0 { didSet { sim?.brightness = Float(brightness) } }
     let sim: WaveSimulationController?
 
     private var task: Task<Void, Never>?
@@ -158,8 +178,7 @@ final class AppModel: ObservableObject {
         let initial = RoomDimensions(length: 3.9, width: 3.2, height: 2.5)
         let s = SimScene(room: initial)
         scene = s
-        let size = UserDefaults.standard.integer(forKey: "simGrid")
-        sim = WaveSimulationController(scene: s, gridSize: size == 384 ? 384 : 256)
+        sim = WaveSimulationController(scene: s)
         refreshDevices()
     }
 
@@ -528,7 +547,7 @@ final class AppModel: ObservableObject {
     }
 
     func place(_ kind: SimItemKind, near p: SIMD2<Double>, undo: UndoManager?) {
-        let item = scene.makeItem(kind, near: p, thickness: kind == .acousticPanel ? materialThickness : nil)
+        let item = scene.makeItem(kind, near: p, thickness: kind == .acousticPanel ? materialThickness : (kind == .bassTrap ? trapLeg : nil))
         addItems([item], undo: undo)
     }
 
@@ -561,12 +580,42 @@ final class AppModel: ObservableObject {
         excitedMode = frequency
         if let f = frequency {
             sim?.excitation = .tone(f)
-            sim?.displayMode = .steadyState
+            displayMode = .levelMap
         } else {
             sim?.excitation = .pulses
-            sim?.displayMode = .live
+            displayMode = .live
         }
         sim?.resetField()
+    }
+
+    // MARK: 3-D simulation
+
+    /// Statistical absorption of the room surfaces: from the measured RT60 when there is one.
+    var simBaseAlpha: Double { RoomAuralizer.baseAlpha(room: room, measuredRT60: analysis?.reverb.midBandRT60) }
+    var simGridDX: Double { sim?.grid.dx ?? 0.06 }
+    var simMaxFrequency: Double { sim?.grid.maxFrequency ?? 0 }
+
+    /// Simulates the bass response at the listener for the bare room and the room with materials (debounced).
+    func scheduleSimResponse(delay: Double = 0.9) {
+        guard let sim else { return }
+        simTask?.cancel()
+        simTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.simComputing = true
+            let sc = self.scene, alpha = self.simBaseAlpha
+            var bare = sc
+            bare.items = []
+            let (a, b) = await Task.detached(priority: .userInitiated) { () -> (FrequencyResponse?, FrequencyResponse?) in
+                let a = sim.simulateResponse(scene: bare, baseAlpha: alpha)
+                let b = sc.items.isEmpty ? a : sim.simulateResponse(scene: sc, baseAlpha: alpha)
+                return (a, b)
+            }.value
+            guard !Task.isCancelled else { return }
+            self.simCurrent = a
+            self.simTreated = b
+            self.simComputing = false
+        }
     }
 
     // MARK: Room size estimate

@@ -13,37 +13,36 @@ public enum RoomAuralizer {
         public var ceiling: Double
     }
 
-    static let itemHeights: [SimItemKind: Double] = [.acousticPanel: 1.2, .curtain: 2.2, .glassWindow: 1.2, .desk: 0, .sofa: 0]
-
-    /// Equivalent absorption area (m² · α) of one item at mid/high frequencies (`low == false`) or in the bass.
-    static func absorptionArea(_ item: SimItem, room: RoomDimensions, low: Bool) -> (frontBack: Double, side: Double, floor: Double) {
-        let thickness = item.kind == .bassTrap ? item.size.x : min(item.size.x, item.size.y)
-        let alpha = low ? item.kind.lowFrequencyAlpha(thickness: thickness) : item.kind.nominalAlpha
+    /// Equivalent absorption area (m² · α) of one item at mid/high frequencies (`low == false`) or in the bass,
+    /// split between the surface groups of the shoebox model.
+    static func absorptionArea(_ item: SimItem, room: RoomDimensions, low: Bool) -> (frontBack: Double, side: Double, floor: Double, ceiling: Double) {
+        let t = item.thickness
+        let alpha = low ? item.kind.lowFrequencyAlpha(thickness: t) : item.kind.midAlpha(thickness: t)
+        let height = max(item.z1 - item.z0, 0.05)
         switch item.kind {
-        case .sofa: return (0, 0, alpha * 1.8)
-        case .desk: return (0, 0, alpha * 0.8)
+        case .sofa: return (0, 0, alpha * min(item.size.x * item.size.y, 1.8) * 1.2, 0)
+        case .desk: return (0, 0, alpha * item.size.x * item.size.y * 0.5, 0)
+        case .ceilingCloud: return (0, 0, 0, alpha * item.size.x * item.size.y * 1.6)   // both faces work
         case .bassTrap:
-            let area = alpha * item.size.x * room.height
-            return (area, area, 0)
+            let area = alpha * item.size.x * height
+            return (area, area, 0, 0)
         default:
-            let length = max(item.size.x, item.size.y)
-            let area = alpha * length * (itemHeights[item.kind] ?? 1.2)
-            // Nearest wall: x-walls (front/back) or y-walls (sides).
+            let area = alpha * max(item.size.x, item.size.y) * height
             let dx = min(item.center.x, room.length - item.center.x)
             let dy = min(item.center.y, room.width - item.center.y)
-            return dx <= dy ? (area, 0, 0) : (0, area, 0)
+            return dx <= dy ? (area, 0, 0, 0) : (0, area, 0, 0)
         }
     }
 
     public static func absorption(base: Double, room: RoomDimensions, items: [SimItem], low: Bool) -> SurfaceAbsorption {
-        var fb = 0.0, side = 0.0, floor = 0.0
+        var fb = 0.0, side = 0.0, floor = 0.0, ceil = 0.0
         for item in items {
             let a = absorptionArea(item, room: room, low: low)
-            fb += a.frontBack; side += a.side; floor += a.floor
+            fb += a.frontBack; side += a.side; floor += a.floor; ceil += a.ceiling
         }
         let fbArea = 2 * room.width * room.height, sideArea = 2 * room.length * room.height, floorArea = room.length * room.width
         return SurfaceAbsorption(frontBack: min(0.95, base + fb / fbArea), side: min(0.95, base + side / sideArea),
-                                 floor: min(0.95, base + floor / floorArea), ceiling: base)
+                                 floor: min(0.95, base + floor / floorArea), ceiling: min(0.95, base + ceil / floorArea))
     }
 
     /// Mean absorption coefficient implied by a measured RT60 (Sabine), clamped to a plausible range.
@@ -59,7 +58,7 @@ public enum RoomAuralizer {
         var delta = 0.0
         for item in items {
             let a = absorptionArea(item, room: room, low: false)
-            delta += a.frontBack + a.side + a.floor
+            delta += a.frontBack + a.side + a.floor + a.ceiling
         }
         return (0.161 * room.volume / a0, 0.161 * room.volume / (a0 + delta))
     }

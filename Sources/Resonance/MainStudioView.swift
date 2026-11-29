@@ -165,10 +165,6 @@ struct SettingsView: View {
                 Text("10 seconds (recommended)").tag(10.0)
             }
             Toggle("Linearity check (second, quieter sweep)", isOn: model.$linearityCheck)
-            Picker("Wave simulation grid", selection: model.$simGrid) {
-                Text("256 × 256").tag(256)
-                Text("384 × 384 (needs relaunch)").tag(384)
-            }
         }
         .formStyle(.grouped)
         .frame(width: 460)
