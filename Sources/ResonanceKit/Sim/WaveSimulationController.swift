@@ -227,6 +227,22 @@ enum AcousticWaveSimulationSource {
         p3 += dot(p3, p3.yzx + 33.33);
         return fract((p3.x + p3.y) * p3.z);
     }
+    float vnoise(float2 p) {
+        float2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash12(i), b = hash12(i + float2(1, 0)), c = hash12(i + float2(0, 1)), d = hash12(i + float2(1, 1));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    }
+    float fbm(float2 p) {
+        float v = 0.0, a = 0.5;
+        for (int i = 0; i < 4; i++) { v += a * vnoise(p); p = p * 2.03 + 11.7; a *= 0.5; }
+        return v;
+    }
+
+    float3 aces(float3 x) {
+        x *= 0.78;
+        return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+    }
 
     float2 boxRange(float3 ro, float3 rd, float3 bmin, float3 bmax) {
         float3 d = select(rd, float3(1e-6), abs(rd) < 1e-6);
@@ -245,6 +261,23 @@ enum AcousticWaveSimulationSource {
         if (a.x > a.y && a.x > a.z) n = float3(sign(q.x), 0, 0);
         else if (a.y > a.z) n = float3(0, sign(q.y), 0);
         else n = float3(0, 0, sign(q.z));
+        return true;
+    }
+
+    // Box with a local frame (columns = local axes in world space), used for the tilted laptop lid.
+    bool boxHitFrame(float3 ro, float3 rd, float3 c, float3 he, float3x3 frame, thread float &t, thread float3 &n) {
+        float3x3 inv = transpose(frame);
+        float3 lo = inv * (ro - c), ld = inv * rd;
+        float2 r = boxRange(lo, ld, -he, he);
+        if (r.y < max(r.x, 0.0)) return false;
+        t = r.x > 0.0 ? r.x : r.y;
+        float3 q = (lo + ld * t) / he;
+        float3 a = abs(q);
+        float3 ln;
+        if (a.x > a.y && a.x > a.z) ln = float3(sign(q.x), 0, 0);
+        else if (a.y > a.z) ln = float3(0, sign(q.y), 0);
+        else ln = float3(0, 0, sign(q.z));
+        n = frame * ln;
         return true;
     }
 
@@ -277,7 +310,6 @@ enum AcousticWaveSimulationSource {
         return col;
     }
 
-    // rgb colour, x: volume strength, y: surface-paint strength
     struct FieldSample { float3 rgb; float vol; float surf; };
 
     FieldSample fieldAt(texture3d<float> fieldTex, texture3d<float> energyTex, sampler s, float3 uvw, constant Scene3DParams& P) {
@@ -309,16 +341,265 @@ enum AcousticWaveSimulationSource {
         return l > 1e-4 ? -g / l : float3(0, 0, 1);
     }
 
-    float3 materialColor(int id) {
-        switch (id) {
-            case 1: return float3(0.30, 0.17, 0.08);     // wood
-            case 2: return float3(0.35, 0.55, 0.70);     // glass
-            case 3: return float3(0.07, 0.42, 0.40);     // acoustic panel / cloud
-            case 4: return float3(0.50, 0.40, 0.27);     // bass trap
-            case 5: return float3(0.42, 0.07, 0.11);     // curtain
-            case 6: return float3(0.17, 0.22, 0.38);     // sofa
-            default: return float3(0.4);
+    // ---- lighting helpers ----
+    constant float3 kKeyDir = float3(0.30, -0.35, 0.89);          // normalised below
+    float3 keyDir() { return normalize(kKeyDir); }
+    float3 keyColor() { return float3(1.00, 0.90, 0.76) * 2.3; }
+    float3 fillColor() { return float3(0.45, 0.58, 0.85) * 0.42; }
+    float3 fillDir() { return normalize(float3(-0.55, 0.45, 0.35)); }
+    float3 ambientColor(float3 n) { return mix(float3(0.07, 0.06, 0.055), float3(0.24, 0.28, 0.37), 0.5 + 0.5 * n.z) * 0.75; }
+    float3 envColor(float3 d) { return mix(float3(0.06, 0.055, 0.05), float3(0.34, 0.37, 0.45), smoothstep(-0.25, 0.85, d.z)) * 0.8; }
+
+    float3 shadePBR(float3 n, float3 v, float3 albedo, float specAmt, float shininess, float shadow, float ao) {
+        float3 L = keyDir();
+        float diff = max(dot(n, L), 0.0);
+        float3 hv = normalize(L + v);
+        float spec = pow(max(dot(n, hv), 0.0), shininess) * specAmt * (shininess + 8.0) * 0.04;
+        float fd = max(dot(n, fillDir()), 0.0);
+        float3 c = albedo * (keyColor() * diff * shadow + fillColor() * fd * (0.5 + 0.5 * ao) + ambientColor(n) * ao);
+        c += keyColor() * spec * shadow;
+        return c;
+    }
+
+    float softShadow(texture3d<float> matTex, sampler lin, float3 p, float3 n, float3 room, constant Scene3DParams& P) {
+        float3 L = keyDir();
+        float s = 1.0;
+        if (dot(n, L) <= 0.0) return 0.0;
+        for (int k = 1; k <= 18; k++) {
+            float3 sp = p + n * 0.025 + L * (0.17 * float(k));
+            if (any(sp < float3(0.0)) || any(sp > room)) break;
+            float o = matTex.sample(lin, sp / room).r;
+            s *= 1.0 - 0.30 * smoothstep(0.15, 0.7, o);
         }
+        // speakers and listener cast shadows too
+        float t; float3 nn;
+        float3 q = p + n * 0.03;
+        if (boxHit(q, L, P.s0.xyz, float3(0.13, 0.11, 0.21), t, nn) && t > 0.0) s *= 0.55;
+        if (boxHit(q, L, P.s1.xyz, float3(0.13, 0.11, 0.21), t, nn) && t > 0.0) s *= 0.55;
+        if (sphereHit(q, L, P.lis.xyz, 0.075, t, nn)) s *= 0.7;
+        return clamp(s, 0.18, 1.0);
+    }
+
+    // ---- procedural materials ----
+    struct Surf { float3 albedo; float3 normal; float spec; float shin; float alpha; };
+
+    Surf surfaceMaterial(int id, float3 pos, float3 n, float3 v) {
+        Surf m;
+        m.normal = n; m.spec = 0.05; m.shin = 20.0; m.alpha = 1.0;
+        float3 an = abs(n);
+        float2 uv = an.z > 0.6 ? pos.xy : (an.x > an.y ? pos.yz : pos.xz);
+        if (id == 1) {            // wood desk
+            float g = fbm(float2(pos.x * 3.0, pos.y * 40.0 + pos.z * 40.0));
+            float rings = 0.5 + 0.5 * sin((pos.y + pos.z) * 90.0 + g * 8.0);
+            m.albedo = mix(float3(0.20, 0.105, 0.045), float3(0.34, 0.19, 0.085), rings * 0.6 + g * 0.4);
+            m.spec = 0.35; m.shin = 48.0;
+        } else if (id == 2) {     // glass
+            m.albedo = float3(0.55, 0.72, 0.85); m.spec = 1.0; m.shin = 160.0; m.alpha = 0.22;
+        } else if (id == 3) {     // acoustic panel / cloud: woven fabric
+            float weave = 0.5 + 0.5 * sin(uv.x * 900.0) * sin(uv.y * 900.0);
+            float tone = 0.88 + 0.12 * weave + (fbm(uv * 55.0) - 0.5) * 0.12;
+            m.albedo = float3(0.05, 0.34, 0.33) * tone;
+            m.normal = normalize(n + 0.05 * float3(sin(uv.x * 900.0), sin(uv.y * 900.0), 0.0) * (1.0 - an.z * 0.0));
+            m.spec = 0.05; m.shin = 8.0;
+        } else if (id == 4) {     // bass trap: beige wrapped fabric with seams
+            float seam = smoothstep(0.012, 0.0, abs(fract(pos.z / 0.62) - 0.5) - 0.482);
+            float weave = 0.5 + 0.5 * sin(uv.x * 700.0) * sin(uv.y * 700.0);
+            m.albedo = float3(0.46, 0.38, 0.26) * (0.9 + 0.1 * weave) * (1.0 - 0.45 * seam);
+            m.spec = 0.04; m.shin = 6.0;
+        } else if (id == 5) {     // curtain: pleats
+            float fold = sin((pos.x + pos.y) * 38.0);
+            m.normal = normalize(n + float3(0.55 * cos((pos.x + pos.y) * 38.0), 0.55 * cos((pos.x + pos.y) * 38.0), 0.0) * 0.6);
+            m.albedo = float3(0.36, 0.055, 0.09) * (0.72 + 0.28 * (0.5 + 0.5 * fold)) * (0.85 + 0.3 * fbm(float2((pos.x + pos.y) * 20.0, pos.z * 3.0)));
+            m.spec = 0.18; m.shin = 14.0;
+        } else {                  // sofa: fabric with tufting
+            float f = fbm(uv * 60.0);
+            float2 cell = fract(uv * 5.0) - 0.5;
+            float tuft = smoothstep(0.09, 0.02, length(cell));
+            m.albedo = float3(0.15, 0.20, 0.34) * (0.85 + 0.3 * f) * (1.0 - 0.35 * tuft);
+            m.spec = 0.08; m.shin = 10.0;
+        }
+        return m;
+    }
+
+    // ---- scene objects (speakers, stands, laptop) ----
+    struct ObjHit { bool hit; float t; float3 color; };
+
+    ObjHit hitSpeaker(float3 ro, float3 rd, float3 c) {
+        ObjHit h; h.hit = false; h.t = 1e9; h.color = float3(0.0);
+        float t; float3 n;
+        float3 he = float3(0.13, 0.11, 0.21);
+        if (boxHit(ro, rd, c, he, t, n)) {
+            h.hit = true; h.t = t;
+            float3 p = ro + rd * t;
+            float3 q = (p - c) / he;
+            // bevelled edges: distance to the nearest edge on this face
+            float3 tq = float3(1.0) - abs(q);
+            float edge = 1e9;
+            if (abs(n.x) > 0.5) edge = min(tq.y, tq.z); else if (abs(n.y) > 0.5) edge = min(tq.x, tq.z); else edge = min(tq.x, tq.y);
+            float3 nn = n;
+            if (edge < 0.10) { float3 sgn = sign(q); float k = (0.10 - edge) / 0.10; nn = normalize(n + k * 0.9 * float3(abs(n.x) > 0.5 ? 0.0 : sgn.x, abs(n.y) > 0.5 ? 0.0 : sgn.y, abs(n.z) > 0.5 ? 0.0 : sgn.z)); }
+            float3 base = float3(0.030, 0.028, 0.026) * (0.8 + 0.4 * fbm(float2(p.y * 25.0, p.z * 4.0)));   // black veneer
+            float spec = 0.45; float shin = 60.0;
+            if (n.x > 0.9) {
+                float2 qq = float2(p.y - c.y, p.z - c.z);
+                base = float3(0.012, 0.012, 0.014);
+                float wf = length(qq - float2(0.0, -0.065));
+                float tw = length(qq - float2(0.0, 0.125));
+                if (wf < 0.092) {
+                    float ring = smoothstep(0.092, 0.084, wf) * smoothstep(0.070, 0.078, wf);
+                    float cone = smoothstep(0.070, 0.0, wf);
+                    base = mix(float3(0.020), float3(0.065, 0.066, 0.07), cone * 0.7 + 0.3 * (0.5 + 0.5 * sin(wf * 400.0)) * smoothstep(0.07, 0.03, wf));
+                    base = mix(base, float3(0.11, 0.11, 0.12), ring);
+                    if (wf < 0.028) base = float3(0.09, 0.09, 0.10);                        // dust cap
+                    spec = 0.5; shin = 40.0;
+                }
+                if (tw < 0.032) {
+                    float rim = smoothstep(0.032, 0.026, tw) * smoothstep(0.020, 0.026, tw);
+                    base = mix(float3(0.62, 0.63, 0.68), float3(0.15), rim);
+                    if (tw < 0.019) base = float3(0.78, 0.80, 0.86);
+                    spec = 1.0; shin = 120.0;
+                }
+                float port = length(qq - float2(0.0, -0.165));
+                if (port < 0.022) base = float3(0.002);
+            }
+            float3 v = -rd;
+            h.color = shadePBR(nn, v, base, spec, shin, 1.0, 0.9) + float3(0.012);
+        }
+        // stand pole and base plate
+        float zs = c.z - he.z;
+        if (zs > 0.05) {
+            if (boxHit(ro, rd, float3(c.x, c.y, zs * 0.5), float3(0.02, 0.02, zs * 0.5), t, n) && t < h.t) {
+                h.hit = true; h.t = t;
+                h.color = shadePBR(n, -rd, float3(0.05, 0.055, 0.065), 0.8, 50.0, 1.0, 0.7);
+            }
+            if (boxHit(ro, rd, float3(c.x, c.y, 0.008), float3(0.11, 0.11, 0.008), t, n) && t < h.t) {
+                h.hit = true; h.t = t;
+                h.color = shadePBR(n, -rd, float3(0.04, 0.045, 0.05), 0.8, 50.0, 1.0, 0.8);
+            }
+        }
+        return h;
+    }
+
+    ObjHit hitLaptop(float3 ro, float3 rd, float3 c, float time) {
+        ObjHit h; h.hit = false; h.t = 1e9; h.color = float3(0.0);
+        float t; float3 n;
+        // aluminium base, hinge towards the speakers (-x), screen leaning back and facing the listener (+x)
+        if (boxHit(ro, rd, c + float3(0, 0, -0.012), float3(0.115, 0.155, 0.007), t, n)) {
+            h.hit = true; h.t = t;
+            float3 p = ro + rd * t;
+            float3 albedo = float3(0.62, 0.64, 0.68);
+            // keyboard deck
+            if (n.z > 0.5) {
+                float2 kq = float2(p.x - c.x, p.y - c.y);
+                float key = step(abs(kq.x + 0.01), 0.07) * step(abs(kq.y), 0.135);
+                float2 kg = fract(float2(kq.y / 0.0185, kq.x / 0.0185));
+                float keys = smoothstep(0.08, 0.14, min(min(kg.x, 1.0 - kg.x), min(kg.y, 1.0 - kg.y)));
+                albedo = mix(albedo, float3(0.03, 0.03, 0.035) * (0.7 + 0.3 * keys), key);
+                float trackpad = step(abs(kq.x - 0.075), 0.032) * step(abs(kq.y), 0.055);
+                albedo = mix(albedo, float3(0.55, 0.57, 0.6), trackpad);
+            }
+            h.color = shadePBR(n, -rd, albedo, 0.9, 70.0, 1.0, 0.9);
+        }
+        float tilt = 1.75;     // radians from the base plane
+        float3 hinge = c + float3(-0.112, 0.0, -0.005);
+        float3 ax = float3(sin(tilt - 1.5708), 0.0, cos(tilt - 1.5708));   // lid "up" direction in the x-z plane
+        // lid frame: local x = across (world y), local y = lid thickness (normal), local z = lid up
+        float3 lx = float3(0.0, 1.0, 0.0);
+        float3 lz = normalize(float3(-0.30, 0.0, 0.954));
+        float3 ly = normalize(cross(lz, lx));    // normal pointing to the +x side after normalisation sign fix
+        if (ly.x < 0.0) ly = -ly;
+        float3x3 frame = float3x3(lx, ly, lz);
+        float3 lidC = hinge + lz * 0.105 + ly * 0.004;
+        if (boxHitFrame(ro, rd, lidC, float3(0.155, 0.004, 0.105), frame, t, n) && t < h.t) {
+            h.hit = true; h.t = t;
+            float3 p = ro + rd * t;
+            float3 local = transpose(frame) * (p - lidC);
+            float3 col;
+            if (dot(n, ly) > 0.5) {      // the screen
+                float2 sq = float2(local.x / 0.145, local.z / 0.095);
+                float bezel = step(max(abs(sq.x), abs(sq.y)), 1.0);
+                float3 screen = float3(0.02, 0.05, 0.10);
+                // live waveform
+                float wave = 0.45 * sin(sq.x * 9.0 + time * 3.0) * exp(-abs(sq.x) * 0.8);
+                float line = smoothstep(0.07, 0.0, abs(sq.y - wave));
+                screen += float3(0.05, 0.55, 0.85) * line * 1.2 + float3(0.02, 0.06, 0.14) * (0.6 + 0.4 * sq.y);
+                col = mix(float3(0.01), screen, bezel) * 1.7;
+            } else {
+                col = shadePBR(n, -rd, float3(0.60, 0.62, 0.66), 0.9, 70.0, 1.0, 0.9);
+            }
+            h.color = col;
+        }
+        // stand
+        float zs = c.z - 0.02;
+        if (zs > 0.05 && boxHit(ro, rd, float3(c.x, c.y, zs * 0.5), float3(0.012, 0.012, zs * 0.5), t, n) && t < h.t) {
+            h.hit = true; h.t = t;
+            h.color = shadePBR(n, -rd, float3(0.50, 0.52, 0.56), 0.8, 60.0, 1.0, 0.8);
+        }
+        return h;
+    }
+
+    // ---- surface of the room (the face the ray leaves through) ----
+    float3 roomSurface(float3 pe, int face, float3 nIn, float3 rd, float3 room, texture3d<float> matTex, sampler lin,
+                       constant Scene3DParams& P, float3 reflOrigin) {
+        float3 col;
+        float3 v = -rd;
+        float shadow = softShadow(matTex, lin, pe, nIn, room, P);
+        float edge = 1e9;
+        for (int a = 0; a < 3; a++) {
+            if ((face / 2) != a) { edge = min(edge, min(pe[a], room[a] - pe[a])); }
+        }
+        float ao = 0.55 + 0.45 * smoothstep(0.0, 0.5, edge);
+        ao *= 1.0 - 0.38 * matTex.sample(lin, (pe + nIn * 0.12) / room).r;
+        ao *= 1.0 - 0.18 * matTex.sample(lin, (pe + nIn * 0.32) / room).r;
+        float3 albedo; float spec = 0.04; float shin = 20.0;
+        float3 nn = nIn;
+        if (face == 4) {          // wooden plank floor
+            float plankW = 0.15;
+            float idx = floor(pe.y / plankW);
+            float r = hash12(float2(idx, 7.0));
+            float seg = floor((pe.x + r * 1.3) / 1.3);
+            float r2 = hash12(float2(idx, seg));
+            float grain = fbm(float2(pe.x * 5.0, pe.y * 90.0 + r * 40.0));
+            float streak = 0.5 + 0.5 * sin(pe.y * 260.0 + grain * 9.0);
+            albedo = mix(float3(0.075, 0.042, 0.022), float3(0.20, 0.115, 0.058), clamp(r2 * 0.55 + grain * 0.5 + streak * 0.12, 0.0, 1.0));
+            float seamY = smoothstep(0.0035, 0.0, abs(fract(pe.y / plankW) - 0.5) - 0.497);
+            float seamX = smoothstep(0.004, 0.0, abs(fract((pe.x + r * 1.3) / 1.3) - 0.5) - 0.497);
+            albedo *= 1.0 - 0.7 * max(seamX, seamY);
+            spec = 0.9; shin = 55.0;
+            nn = normalize(nIn + float3((grain - 0.5) * 0.04, (streak - 0.5) * 0.03, 0.0));
+        } else if (face == 5) {   // ceiling
+            albedo = float3(0.62, 0.63, 0.66) * (0.95 + 0.1 * fbm(pe.xy * 40.0));
+        } else {                  // plastered walls with skirting board and picture rail
+            float h = pe.z;
+            float plaster = 0.94 + 0.12 * fbm(float2((face < 2 ? pe.y : pe.x) * 34.0, pe.z * 34.0));
+            albedo = float3(0.50, 0.52, 0.56) * plaster;
+            if (h < 0.11) { albedo = float3(0.72, 0.72, 0.70); spec = 0.35; shin = 30.0; }
+            float cap = smoothstep(0.010, 0.0, abs(h - 0.11) - 0.0);
+            albedo *= 1.0 - 0.35 * cap;
+            if (h > room.z - 0.06) { albedo = float3(0.72, 0.72, 0.70); }
+        }
+        col = shadePBR(nn, v, albedo, spec, shin, shadow, ao);
+        // glossy floor: Fresnel reflection of the room and of the speakers / laptop
+        if (face == 4) {
+            float fres = 0.05 + 0.95 * pow(1.0 - max(dot(nn, v), 0.0), 5.0);
+            float3 rdir = reflect(rd, nn);
+            float3 refl = envColor(rdir);
+            float tBest = 1e9;
+            ObjHit a = hitSpeaker(reflOrigin, rdir, P.s0.xyz);
+            ObjHit b = hitSpeaker(reflOrigin, rdir, P.s1.xyz);
+            ObjHit l = hitLaptop(reflOrigin, rdir, P.lis.xyz, 0.0);
+            if (a.hit && a.t < tBest) { tBest = a.t; refl = a.color; }
+            if (b.hit && b.t < tBest) { tBest = b.t; refl = b.color; }
+            if (l.hit && l.t < tBest) { tBest = l.t; refl = l.color; }
+            col = mix(col, refl, clamp(fres * 0.9 + 0.04, 0.0, 0.75));
+        }
+        // faint measurement grid (every 0.5 m)
+        float2 sc = face < 2 ? pe.yz : (face < 4 ? pe.xz : pe.xy);
+        float2 g = sc / 0.5;
+        float2 w = fwidth(g) * 1.2 + 1e-4;
+        float2 ln = 1.0 - smoothstep(float2(0.0), w, abs(fract(g - 0.5) - 0.5));
+        col += float3(0.10, 0.17, 0.25) * max(ln.x, ln.y) * 0.22;
+        return col;
     }
 
     fragment float4 scene3d_fragment(VOut in [[stage_in]],
@@ -335,125 +616,60 @@ enum AcousticWaveSimulationSource {
         float3 room = P.room.xyz;
         float cell = P.room.w;
         float3 texel = 1.0 / P.dims.xyz;
-        float3 keyDir = normalize(float3(0.30, -0.35, 0.89));    // towards the light
+        float3 L = keyDir();
+        float time = P.pad;
 
         // Studio backdrop
         float2 vc = in.uv - 0.5;
-        float3 bgCol = mix(float3(0.030, 0.036, 0.050), float3(0.006, 0.007, 0.012), clamp(dot(vc, vc) * 2.2, 0.0, 1.0));
+        float3 bgCol = mix(float3(0.040, 0.046, 0.062), float3(0.008, 0.009, 0.014), clamp(dot(vc, vc) * 2.4, 0.0, 1.0));
 
+        float wallT = 0.13;
+        float2 rOuter = boxRange(ro, rd, float3(-wallT, -wallT, -0.09), room + float3(wallT, wallT, 0.0));
         float2 rr = boxRange(ro, rd, float3(0.0), room);
-        if (rr.y < max(rr.x, 0.0)) { return float4(bgCol, 1.0); }
+        if (rr.y < max(rr.x, 0.0)) {
+            // Cut-away wall thickness: rays that only graze the shell show the plaster section.
+            if (rOuter.y >= max(rOuter.x, 0.0)) {
+                float3 pq = ro + rd * max(rOuter.x, 0.0);
+                float3 inner = float3(0.0);
+                float3 nOuter = float3(0, 0, 1);
+                float3 lo = float3(-wallT, -wallT, -0.09), hi = room + float3(wallT, wallT, 0.0);
+                float dd[6] = { pq.x - lo.x, hi.x - pq.x, pq.y - lo.y, hi.y - pq.y, pq.z - lo.z, hi.z - pq.z };
+                int f = 0; float dm = dd[0];
+                for (int k = 1; k < 6; k++) { if (dd[k] < dm) { dm = dd[k]; f = k; } }
+                nOuter = f == 0 ? float3(-1,0,0) : (f == 1 ? float3(1,0,0) : (f == 2 ? float3(0,-1,0) : (f == 3 ? float3(0,1,0) : (f == 4 ? float3(0,0,-1) : float3(0,0,1)))));
+                float3 sec = float3(0.78, 0.77, 0.73) * (0.35 + 0.8 * max(dot(nOuter, L), 0.0) + 0.25 * (0.5 + 0.5 * nOuter.z));
+                return float4(aces(sec), 1.0);
+            }
+            return float4(bgCol, 1.0);
+        }
         float tIn = max(rr.x, 0.0), tOut = rr.y;
 
-        // ---- objects: speakers on stands and the listener ----
+        // ---- objects ----
         float tObj = 1e9; float3 objCol = float3(0.0); bool objHit = false;
-        float3 spk[2] = { P.s0.xyz, P.s1.xyz };
-        for (int i = 0; i < 2; i++) {
-            float t; float3 n;
-            float3 c = spk[i];
-            if (boxHit(ro, rd, c, float3(0.13, 0.11, 0.21), t, n) && t < tObj) {
-                tObj = t; objHit = true;
-                float3 p = ro + rd * t;
-                float3 base = float3(0.018, 0.019, 0.024);
-                if (n.x > 0.9) {
-                    float2 q = float2(p.y - c.y, p.z - c.z);
-                    float wf = length(q - float2(0.0, -0.075));
-                    float tw = length(q - float2(0.0, 0.13));
-                    if (wf < 0.092) { base = wf > 0.078 ? float3(0.16, 0.16, 0.18) : mix(float3(0.035), float3(0.075), smoothstep(0.0, 0.07, wf)); }
-                    if (tw < 0.03) { base = tw > 0.022 ? float3(0.20) : float3(0.55, 0.56, 0.60); }
-                }
-                float diff = max(dot(n, keyDir), 0.0);
-                float3 refl = reflect(-keyDir, n);
-                float spec = pow(max(dot(refl, -rd), 0.0), 36.0);
-                objCol = base * (0.45 + 0.9 * diff) + float3(0.5) * spec * 0.6 + float3(0.02, 0.05, 0.07) * (1.0 - n.z) ;
-            }
-            float zs = c.z - 0.21;
-            if (zs > 0.05 && boxHit(ro, rd, float3(c.x, c.y, zs * 0.5), float3(0.022, 0.022, zs * 0.5), t, n) && t < tObj) {
-                tObj = t; objHit = true;
-                objCol = float3(0.05, 0.055, 0.065) * (0.5 + 0.8 * max(dot(n, keyDir), 0.0));
-            }
-        }
         {
-            float t; float3 n;
-            float3 c = P.lis.xyz;
-            if (sphereHit(ro, rd, c, 0.075, t, n) && t < tObj) {
-                tObj = t; objHit = true;
-                float rim = pow(1.0 - max(dot(n, -rd), 0.0), 2.0);
-                objCol = float3(1.10, 1.12, 1.18) * (0.55 + 0.45 * max(dot(n, keyDir), 0.0)) + float3(0.1, 0.5, 0.8) * rim * 0.7;
-            }
-            float zs = c.z - 0.075;
-            if (zs > 0.05 && boxHit(ro, rd, float3(c.x, c.y, zs * 0.5), float3(0.012, 0.012, zs * 0.5), t, n) && t < tObj) {
-                tObj = t; objHit = true;
-                objCol = float3(0.50, 0.52, 0.56) * (0.5 + 0.6 * max(dot(n, keyDir), 0.0));
-            }
+            ObjHit a = hitSpeaker(ro, rd, P.s0.xyz);
+            ObjHit b = hitSpeaker(ro, rd, P.s1.xyz);
+            ObjHit l = hitLaptop(ro, rd, P.lis.xyz, time);
+            if (a.hit && a.t < tObj) { tObj = a.t; objCol = a.color; objHit = true; }
+            if (b.hit && b.t < tObj) { tObj = b.t; objCol = b.color; objHit = true; }
+            if (l.hit && l.t < tObj) { tObj = l.t; objCol = l.color; objHit = true; }
         }
 
-        // ---- room surface behind everything (the face the ray exits through) ----
+        // ---- room surface behind everything ----
         float3 pe = ro + rd * tOut;
         float dists[6] = { pe.x, room.x - pe.x, pe.y, room.y - pe.y, pe.z, room.z - pe.z };
         int face = 0; float dmin = dists[0];
         for (int k = 1; k < 6; k++) { if (dists[k] < dmin) { dmin = dists[k]; face = k; } }
-        float3 nIn = float3(0.0);
-        float2 sc = float2(0.0);
-        if (face == 0) { nIn = float3(1, 0, 0); sc = pe.yz; }
-        else if (face == 1) { nIn = float3(-1, 0, 0); sc = pe.yz; }
-        else if (face == 2) { nIn = float3(0, 1, 0); sc = pe.xz; }
-        else if (face == 3) { nIn = float3(0, -1, 0); sc = pe.xz; }
-        else if (face == 4) { nIn = float3(0, 0, 1); sc = pe.xy; }
-        else { nIn = float3(0, 0, -1); sc = pe.xy; }
-        float3 base;
-        if (face == 4) {
-            float plank = floor(pe.y / 0.14);
-            float shade = 0.85 + 0.30 * hash12(float2(plank, floor(pe.x / 1.2 + hash12(float2(plank, 3.0)) * 5.0)));
-            base = float3(0.145, 0.105, 0.075) * shade;
-            float seam = smoothstep(0.004, 0.0, abs(fract(pe.y / 0.14) - 0.5) - 0.49);
-            base *= 1.0 - 0.35 * seam;
-        } else if (face == 5) {
-            base = float3(0.13, 0.14, 0.17);
-        } else {
-            base = float3(0.20, 0.22, 0.27);
-        }
-        // grid lines every 0.5 m
-        {
-            float2 g = sc / 0.5;
-            float2 w = fwidth(g) * 1.2 + 1e-4;
-            float2 ln = 1.0 - smoothstep(float2(0.0), w, abs(fract(g - 0.5) - 0.5));
-            base += float3(0.10, 0.17, 0.25) * max(ln.x, ln.y) * 0.5;
-        }
-        // ambient occlusion: room edges, furniture and panels
-        float edge = 1e9;
-        float3 pa = pe;
-        float3 lim = room;
-        for (int a = 0; a < 3; a++) {
-            bool isFaceAxis = (face / 2) == a;
-            if (!isFaceAxis) { edge = min(edge, min(pa[a], lim[a] - pa[a])); }
-        }
-        float ao = 0.62 + 0.38 * smoothstep(0.0, 0.55, edge);
-        float3 ptex = (pe + nIn * 0.001) / room;
-        ao *= 1.0 - 0.55 * occupancy(matTex, lin, (pe + nIn * 0.12) / room);
-        ao *= 1.0 - 0.35 * occupancy(matTex, lin, (pe + nIn * 0.32) / room);
-        // soft shadow from furniture/absorbers towards the key light
-        float shadow = 1.0;
-        if (dot(nIn, keyDir) > 0.0) {
-            for (int k = 1; k <= 14; k++) {
-                float3 sp = pe + nIn * 0.03 + keyDir * (0.2 * float(k));
-                if (any(sp < float3(0.0)) || any(sp > room)) break;
-                if (occupancy(matTex, lin, sp / room) > 0.3) { shadow = 0.52; break; }
-            }
-        }
-        // contact shadows of speakers and listener on the floor
-        if (face == 4) {
-            for (int i = 0; i < 2; i++) { float d = length(pe.xy - spk[i].xy); ao *= 1.0 - 0.5 * exp(-(d * d) / 0.045); }
-            float dl = length(pe.xy - P.lis.xy); ao *= 1.0 - 0.35 * exp(-(dl * dl) / 0.03);
-        }
-        float diffuse = max(dot(nIn, keyDir), 0.0);
-        float3 surf = base * (0.30 + 0.85 * diffuse * shadow) * ao;
-        // paint the sound field onto the surface
+        float3 nIn = face == 0 ? float3(1, 0, 0) : (face == 1 ? float3(-1, 0, 0) : (face == 2 ? float3(0, 1, 0) : (face == 3 ? float3(0, -1, 0) : (face == 4 ? float3(0, 0, 1) : float3(0, 0, -1)))));
+        float3 surf = roomSurface(pe, face, nIn, rd, room, matTex, lin, P, pe + nIn * 0.01);
         {
             float3 uvw = (pe + nIn * (cell * 0.75)) / room;
             FieldSample f = fieldAt(fieldTex, energyTex, lin, uvw, P);
             float k = P.surfaceMix * f.surf;
-            surf = mix(surf, f.rgb * (0.55 + 0.65 * diffuse * shadow + 0.2) * ao, k);
+            // tint the lit material with the field colour so grain, plaster and shadows stay visible under the heat map
+            float lum = dot(surf, float3(0.30, 0.59, 0.11));
+            float3 painted = f.rgb * (0.50 + 1.55 * lum) + surf * 0.10;
+            surf = mix(surf, painted, k * 0.92);
         }
 
         // ---- volume march ----
@@ -472,36 +688,38 @@ enum AcousticWaveSimulationSource {
                 float3 uvw = pos / room;
                 float occ = matTex.sample(lin, uvw).r;
                 if (occ > 0.3) {
-                    // refine the surface position between the previous and the current sample
                     float tLo = t - stepLen, tHi = t;
                     for (int b = 0; b < 5; b++) {
                         float tm = 0.5 * (tLo + tHi);
                         if (matTex.sample(lin, (ro + rd * tm) / room).r > 0.3) { tHi = tm; } else { tLo = tm; }
                     }
-                    uvw = (ro + rd * tHi) / room;
+                    float3 hp = ro + rd * tHi;
+                    uvw = hp / room;
                     float3 nrm = occupancyNormal(matTex, lin, uvw, texel * 1.6);
                     int id = int(matTex.sample(nn, uvw).g * 255.0 + 0.5);
-                    if (id == 0) {   // the smoothed surface can sit just outside the obstacle voxels: look at the neighbours
+                    if (id == 0) {
                         float3 offs[6] = { float3(texel.x,0,0), float3(-texel.x,0,0), float3(0,texel.y,0), float3(0,-texel.y,0), float3(0,0,texel.z), float3(0,0,-texel.z) };
                         for (int q = 0; q < 6; q++) { id = max(id, int(matTex.sample(nn, uvw + offs[q]).g * 255.0 + 0.5)); }
                     }
-                    float3 m = materialColor(id);
-                    float diff = max(dot(nrm, keyDir), 0.0);
-                    float3 refl = reflect(-keyDir, nrm);
-                    float spec = pow(max(dot(refl, -rd), 0.0), id == 2 ? 60.0 : 18.0) * (id == 2 ? 0.9 : (id == 1 ? 0.25 : 0.06));
-                    float fres = pow(1.0 - max(dot(nrm, -rd), 0.0), 3.0);
-                    float3 sc2 = m * (0.28 + 0.9 * diff) + float3(spec) + float3(0.12, 0.2, 0.3) * fres * (id == 2 ? 1.0 : 0.25);
-                    // Items on the cut-away near walls are ghosted so they never hide the room.
+                    Surf m = surfaceMaterial(id, hp, nrm, -rd);
+                    float sh = softShadow(matTex, lin, hp, m.normal, room, P);
+                    float aoI = 0.65 + 0.35 * (1.0 - matTex.sample(lin, (hp + m.normal * 0.1) / room).r);
+                    float3 sc2 = shadePBR(m.normal, -rd, m.albedo, m.spec, m.shin, sh, aoI);
+                    if (id == 2) {   // glass: Fresnel reflection of the room
+                        float fres = 0.04 + 0.96 * pow(1.0 - max(dot(m.normal, -rd), 0.0), 5.0);
+                        sc2 = mix(sc2, envColor(reflect(rd, m.normal)) * 1.6, clamp(fres + 0.15, 0.0, 0.9));
+                    }
                     float ghost = 1.0 - smoothstep(0.15, 0.9, tHi - tIn);
                     if (ghost > 0.05 && !wasSolid) {
-                        float a = mix(id == 2 ? 0.78 : 1.0, 0.22, ghost);
+                        float a = mix(m.alpha > 0.5 ? 1.0 : 0.5, 0.30, ghost);
+                        sc2 = mix(sc2, sc2 * 1.9 + float3(0.05, 0.07, 0.09), ghost);
                         col += T * a * sc2;
                         T *= (1.0 - a);
                         wasSolid = true;
                         continue;
                     }
                     if (wasSolid) { continue; }
-                    float a = (id == 2) ? 0.78 : 1.0;
+                    float a = m.alpha < 0.5 ? 0.55 : 1.0;
                     col += T * a * sc2;
                     T *= (1.0 - a);
                     if (T < 0.03) { solidHit = true; break; }
@@ -515,14 +733,13 @@ enum AcousticWaveSimulationSource {
                 if (T < 0.02) break;
             }
         }
-        // what is behind the volume: object in front of the wall, or the wall itself
         if (!solidHit && T > 0.02) {
             float3 behind = objHit && tObj <= tOut ? objCol : surf;
             col += T * behind;
         }
-        // finishing: vignette, soft tone curve, dithering
-        col *= 1.0 - 0.28 * clamp(dot(vc, vc) * 1.6, 0.0, 1.0);
-        col = col / (1.0 + 0.12 * max(col - 1.0, 0.0));
+        // finishing: gentle bloom-like lift on bright field colours, tone map, vignette, dither
+        col *= 1.0 - 0.30 * clamp(dot(vc, vc) * 1.6, 0.0, 1.0);
+        col = aces(col * 1.05);
         col += (hash12(pix * 1.7) - 0.5) / 255.0;
         return float4(max(col, 0.0), 1.0);
     }
@@ -718,10 +935,12 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
     public var dbRange: Float = 24
     /// 3-D view: opacity of the sound-field volume, and how strongly the field paints the room surfaces.
     public var volumeDensity: Float = 1
-    public var surfaceMix: Float = 0.78
+    public var surfaceMix: Float = 0.80
     /// Drawable resolution relative to points (capped by the screen's backing scale).
     public var renderQuality: CGFloat = 1.5
     public var camera: OrbitCamera
+    /// GPU time of the last offscreen snapshot, in milliseconds (diagnostics).
+    public private(set) var lastSnapshotGPUMilliseconds = 0.0
     private var autoGain: Float = 2, autoEnergyGain: Float = 4
     private var holdP: Float = 0, holdE: Float = 0
     private var frameCount = 0
@@ -969,6 +1188,7 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
             enc.endEncoding()
         }
         cmd2.commit(); cmd2.waitUntilCompleted()
+        lastSnapshotGPUMilliseconds = (cmd2.gpuEndTime - cmd2.gpuStartTime) * 1000
         var halves = [UInt16](repeating: 0, count: width * height * 4)
         halves.withUnsafeMutableBytes { target.getBytes($0.baseAddress!, bytesPerRow: width * 8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0) }
         var bytes = [UInt8](repeating: 255, count: width * height * 4)

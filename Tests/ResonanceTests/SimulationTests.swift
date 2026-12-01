@@ -251,6 +251,24 @@ final class Render3DTests: XCTestCase {
         XCTAssertGreaterThan(sum2 / n - (sum / n) * (sum / n), 100)
     }
 
+    func testPhotorealFrameRendersInRealTime() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let c = try XCTUnwrap(WaveSimulationController(scene: bedroom(), baseAlpha: 0.15))
+        c.excitation = .tone(60)
+        c.displayMode = .levelMap
+        _ = try XCTUnwrap(c.renderSnapshot(width: 800, height: 500, simulateSteps: 200))   // warm-up
+        let img = try XCTUnwrap(c.renderSnapshot(width: 1650, height: 1050, simulateSteps: 0))
+        writePNG(img, name: "scene3d_hires.png")
+        print("3D frame 1650x1050: GPU \(String(format: "%.1f", c.lastSnapshotGPUMilliseconds)) ms")
+        XCTAssertGreaterThan(c.lastSnapshotGPUMilliseconds, 0)
+        XCTAssertLessThan(c.lastSnapshotGPUMilliseconds, 60, "a full 3-D frame must stay interactive")
+        // detail check: lots of distinct luminance values (procedural materials, shadows), not flat colour
+        let data = try XCTUnwrap(img.dataProvider?.data as Data?)
+        var hist = Set<UInt8>()
+        for i in stride(from: 0, to: data.count, by: 4 * 37) { hist.insert(data[i + 1] / 4) }
+        XCTAssertGreaterThan(hist.count, 40)
+    }
+
     func testCameraProjectionRoundTripAndPicking() {
         let room = RoomDimensions(length: 4, width: 3, height: 2.5)
         let cam = OrbitCamera.defaultCamera(room: room)
