@@ -8,7 +8,9 @@ A/B it live, simulates treatments on a GPU wave model, and **proves the result b
 Zero dependencies · fully offline · ~4 MB app · macOS 14+ · Swift 5.10+
 
 ![Visualizer: materials palette, live wave simulation with treatments, predicted reverb and Hear this room](docs/visualizer.jpg)
-*Visualizer (3-D simulation, floor-plan slice): a 45 Hz tone excites the room's length mode: antinodes at both end walls, a null at the predicted centre line. Below: simulated bass response at the listener vs the measurement. Left: materials with their real absorption curves.*
+*Visualizer: the room in real-time 3-D (orbit, zoom, drag speakers, click walls to place materials). A 60 Hz tone is painted onto the floor and walls as a sound-level map; blue bands are nulls. Below: simulated bass response at the listener vs the measurement. Left: materials with their real absorption curves.*
+
+![Rendered 3-D room: speakers on stands, listener, sofa, desk, panels, curtain, window, ceiling cloud and the standing wave painted on the surfaces](docs/scene3d.png)
 
 ![Results: room health, trust report and detected room modes](docs/results.jpg)
 *Results: health score, acoustic metrics, a trust report on the measurement, and detected modes matched to the room's theoretical modes (virtual bedroom shown).*
@@ -21,7 +23,7 @@ A mic/speaker response is smooth and broad; room modes are narrow. Resonance the
 - averages up to 5 positions, and
 - **verifies** with a before/after re-measurement (same mic, same position, so the mic response cancels exactly).
 
-## The room visualizer is a real 3-D acoustic simulation
+## The room visualizer is a real 3-D acoustic simulation, rendered in 3-D
 A GPU finite-difference solver (staggered pressure/velocity scheme, Metal) runs your actual room: length × width × height, walls
 absorbing like your measured RT60, speakers and listener at their real positions and heights, and every material placed at its real
 height (panels at ear level, bass traps floor to ceiling, ceiling clouds, sofas, desks, windows).
@@ -30,7 +32,8 @@ height (panels at ear level, bass traps floor to ceiling, ceiling clouds, sofas,
   nothing in the bass (velocity is ~0 at the wall) while 20 cm and deep corner traps work. The palette shows each material's real absorption
   curve (125 Hz – 4 kHz) for the chosen thickness.
 - **Walls** use a locally-reacting admittance calibrated from the measured RT60 (random-incidence absorption → admittance).
-- **Views**: floor plan at any height or side cross-section at any position; live waves or a steady-tone *sound-level map* in dB that shows
+- **Rendering**: a ray-marched Metal renderer draws the room in perspective: lit wood floor, gridded walls, speakers on stands, the listener, and every material as shaded geometry with soft shadows and ambient occlusion. The sound field is a volume plus a heat-map painted on every wall and the floor. Orbit, zoom, drag speakers, click surfaces to place materials; near-wall items are ghosted so they never hide the room.
+- **Views**: 3-D, floor plan at any height, or side cross-section at any position; live waves or a steady-tone *sound-level map* in dB that shows
   where bass piles up and cancels.
 - **Simulated bass response at the listener**, bare room vs room with your materials, overlaid on your measurement.
 - **Validated by tests**: rigid-box modes match theory (within 2.5 Hz), wall absorption decays at the theoretical T60, the GPU kernels equal

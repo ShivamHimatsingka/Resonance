@@ -44,6 +44,33 @@ public struct SimGrid3D {
 
     public func index(_ i: Int, _ j: Int, _ k: Int) -> Int { i + nx * (j + ny * k) }
 
+    /// RGBA8 volume for the renderer: R = smoothed obstacle occupancy (solid or porous; a 3×3×3 box blur so
+    /// surfaces and normals are smooth), G = material id of the obstacle voxel.
+    /// ids: 1 wood desk, 2 glass, 3 panel / cloud, 4 bass trap, 5 curtain, 6 sofa.
+    public func materialVolume() -> [UInt8] {
+        var ids = [UInt8](repeating: 0, count: cellCount)
+        var occ = [Float](repeating: 0, count: cellCount)
+        for (i, c) in cells.enumerated() {
+            var id: UInt8 = 0
+            if c.solid > 0.5 { id = c.beta >= 0.045 ? 2 : 1 }
+            else if c.sigma > 300 { id = c.sigma >= 8000 ? 5 : (c.sigma >= 3000 ? 3 : (c.sigma >= 1500 ? 6 : 4)) }
+            ids[i] = id
+            occ[i] = id != 0 ? 1 : 0
+        }
+        var out = [UInt8](repeating: 0, count: cellCount * 4)
+        for k in 0..<nz { for j in 0..<ny { for i in 0..<nx {
+            var sum: Float = 0
+            for dk in -1...1 { for dj in -1...1 { for di in -1...1 {
+                let a = min(max(i + di, 0), nx - 1), b = min(max(j + dj, 0), ny - 1), c = min(max(k + dk, 0), nz - 1)
+                sum += occ[index(a, b, c)]
+            } } }
+            let idx = index(i, j, k)
+            out[4 * idx] = UInt8(min(255, (sum / 27 * 255).rounded()))
+            out[4 * idx + 1] = ids[idx]
+        } } }
+        return out
+    }
+
     public func cell(for p: SIMD3<Double>) -> SIMD3<Int> {
         SIMD3(min(max(Int(p.x / dx), 0), nx - 1), min(max(Int(p.y / dx), 0), ny - 1), min(max(Int(p.z / dx), 0), nz - 1))
     }

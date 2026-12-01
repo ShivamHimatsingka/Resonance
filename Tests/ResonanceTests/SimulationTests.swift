@@ -205,3 +205,79 @@ final class GPUSimulationTests: XCTestCase {
         XCTAssertLessThan(pb, pa - 1.0, "four deep corner traps must visibly tame the bass peaks")
     }
 }
+
+import ImageIO
+import UniformTypeIdentifiers
+
+final class Render3DTests: XCTestCase {
+    private func writePNG(_ image: CGImage, name: String) {
+        let dir = ProcessInfo.processInfo.environment["RESONANCE_SNAPSHOT_DIR"] ?? NSTemporaryDirectory()
+        let url = URL(fileURLWithPath: dir).appendingPathComponent(name)
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, image, nil)
+        CGImageDestinationFinalize(dest)
+        print("snapshot:", url.path)
+    }
+
+    private func bedroom() -> SimScene {
+        var s = SimScene(room: RoomDimensions(length: 3.9, width: 3.2, height: 2.5))
+        s.add(s.makeItem(.bassTrap, near: SIMD2(0.1, 0.1)))
+        s.add(s.makeItem(.bassTrap, near: SIMD2(3.8, 3.1)))
+        s.add(s.makeItem(.acousticPanel, near: SIMD2(2.0, 0.1)))
+        s.add(s.makeItem(.curtain, near: SIMD2(3.85, 1.0)))
+        s.add(s.makeItem(.desk, near: SIMD2(3.0, 2.4)))
+        s.add(s.makeItem(.sofa, near: SIMD2(1.6, 2.7)))
+        s.add(s.makeItem(.ceilingCloud, near: SIMD2(2.4, 1.6)))
+        s.add(s.makeItem(.glassWindow, near: SIMD2(2.6, 3.19)))
+        return s
+    }
+
+    func testRender3DSceneIsNotBlankAndShowsField() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let c = try XCTUnwrap(WaveSimulationController(scene: bedroom(), baseAlpha: 0.15))
+        c.excitation = .tone(87)
+        c.displayMode = .levelMap
+        let img = try XCTUnwrap(c.renderSnapshot(width: 1100, height: 700, simulateSteps: 9000))
+        writePNG(img, name: "scene3d_level.png")
+        c.excitation = .pulses
+        c.displayMode = .live
+        let img2 = try XCTUnwrap(c.renderSnapshot(width: 1100, height: 700, simulateSteps: 700))
+        writePNG(img2, name: "scene3d_waves.png")
+        // not blank: pixel variance
+        let data = try XCTUnwrap(img.dataProvider?.data as Data?)
+        var sum = 0.0, sum2 = 0.0
+        for i in stride(from: 0, to: data.count, by: 4) { let v = Double(data[i]) + Double(data[i + 1]) + Double(data[i + 2]); sum += v; sum2 += v * v }
+        let n = Double(data.count / 4)
+        XCTAssertGreaterThan(sum2 / n - (sum / n) * (sum / n), 100)
+    }
+
+    func testCameraProjectionRoundTripAndPicking() {
+        let room = RoomDimensions(length: 4, width: 3, height: 2.5)
+        let cam = OrbitCamera.defaultCamera(room: room)
+        let p = SIMD3(1.2, 2.0, 1.1)
+        let n = cam.project(p, aspect: 1.5)!
+        let r = cam.ray(forNormalized: n, aspect: 1.5)
+        // the ray through the projected point passes through p
+        let t = simd_dot(p - r.origin, r.direction)
+        XCTAssertLessThan(simd_distance(r.origin + r.direction * t, p), 1e-6)
+        var scene = SimScene(room: room)
+        scene.speakers = [SIMD2(0.6, 0.9), SIMD2(0.6, 2.1)]
+        let sp = cam.project(SIMD3(0.6, 0.9, scene.speakerHeight), aspect: 1.5)!
+        let ray = cam.ray(forNormalized: sp, aspect: 1.5)
+        XCTAssertEqual(RoomPicking.pick(origin: ray.origin, direction: ray.direction, scene: scene), .speaker(0))
+        let ground = RoomPicking.groundPoint(origin: ray.origin, direction: ray.direction, height: scene.speakerHeight)!
+        XCTAssertEqual(ground.x, 0.6, accuracy: 1e-6)
+        // looking at the middle of the screen hits some room surface
+        let mid = cam.ray(forNormalized: SIMD2(0.5, 0.5), aspect: 1.5)
+        if case .surface = RoomPicking.pick(origin: mid.origin, direction: mid.direction, scene: scene) {} else { XCTFail("expected a surface hit") }
+    }
+
+    func testMaterialVolumeMarksObstacles() {
+        let s = bedroom()
+        let g = SimGrid3D(scene: s, baseAlpha: 0.15)
+        let vol = g.materialVolume()
+        var ids = Set<UInt8>()
+        for i in 0..<g.cellCount where vol[4 * i + 1] != 0 { ids.insert(vol[4 * i + 1]); XCTAssertGreaterThan(vol[4 * i], 30) }
+        XCTAssertTrue(ids.isSuperset(of: [1, 2, 3, 4, 5, 6]), "ids found: \(ids)")
+    }
+}

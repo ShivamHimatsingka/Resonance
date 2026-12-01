@@ -209,6 +209,323 @@ enum AcousticWaveSimulationSource {
         if (edge) col = srgb2lin(float3(0.62, 0.72, 0.85));
         return float4(col, 1.0);
     }
+
+    // ===================== 3-D scene renderer =====================
+
+    struct Scene3DParams {
+        float4 camPos; float4 camRight; float4 camUp; float4 camFwd;
+        float4 room;          // L, W, H, cell size
+        float4 s0; float4 s1; float4 lis;   // speaker 0, speaker 1, listener (xyz)
+        float4 dims;          // nx, ny, nz, 0
+        float tanHalf; float aspect; float gain; float energyGain;
+        int mode; int maxSteps; float dbRange; float density;
+        float surfaceMix; float viewW; float viewH; float pad;
+    };
+
+    float hash12(float2 p) {
+        float3 p3 = fract(float3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+    }
+
+    float2 boxRange(float3 ro, float3 rd, float3 bmin, float3 bmax) {
+        float3 d = select(rd, float3(1e-6), abs(rd) < 1e-6);
+        float3 inv = 1.0 / d;
+        float3 t0 = (bmin - ro) * inv, t1 = (bmax - ro) * inv;
+        float3 tmin = min(t0, t1), tmax = max(t0, t1);
+        return float2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
+    }
+
+    bool boxHit(float3 ro, float3 rd, float3 c, float3 he, thread float &t, thread float3 &n) {
+        float2 r = boxRange(ro, rd, c - he, c + he);
+        if (r.y < max(r.x, 0.0)) return false;
+        t = r.x > 0.0 ? r.x : r.y;
+        float3 q = (ro + rd * t - c) / he;
+        float3 a = abs(q);
+        if (a.x > a.y && a.x > a.z) n = float3(sign(q.x), 0, 0);
+        else if (a.y > a.z) n = float3(0, sign(q.y), 0);
+        else n = float3(0, 0, sign(q.z));
+        return true;
+    }
+
+    bool sphereHit(float3 ro, float3 rd, float3 c, float r, thread float &t, thread float3 &n) {
+        float3 oc = ro - c;
+        float b = dot(oc, rd);
+        float disc = b * b - (dot(oc, oc) - r * r);
+        if (disc < 0.0) return false;
+        t = -b - sqrt(disc);
+        if (t < 0.0) return false;
+        n = normalize(ro + rd * t - c);
+        return true;
+    }
+
+    float3 signedColor(float v) {
+        float3 bg = srgb2lin(float3(11.0, 14.0, 20.0) / 255.0);
+        float3 cyan = srgb2lin(float3(0.05, 0.85, 1.0));
+        float3 blue = srgb2lin(float3(0.10, 0.25, 0.95));
+        float3 amber = srgb2lin(float3(1.0, 0.70, 0.10));
+        float3 crimson = srgb2lin(float3(1.0, 0.10, 0.20));
+        float3 col;
+        if (v >= 0.0) {
+            col = mix(bg, amber, smoothstep(0.0, 0.55, v));
+            col = mix(col, crimson, smoothstep(0.55, 1.0, v));
+        } else {
+            float a = -v;
+            col = mix(bg, blue, smoothstep(0.0, 0.5, a));
+            col = mix(col, cyan, smoothstep(0.5, 1.0, a));
+        }
+        return col;
+    }
+
+    // rgb colour, x: volume strength, y: surface-paint strength
+    struct FieldSample { float3 rgb; float vol; float surf; };
+
+    FieldSample fieldAt(texture3d<float> fieldTex, texture3d<float> energyTex, sampler s, float3 uvw, constant Scene3DParams& P) {
+        FieldSample f;
+        if (P.mode == 0) {
+            float v = clamp(fieldTex.sample(s, uvw).r * P.gain, -1.5, 1.5);
+            f.rgb = signedColor(v) * (1.0 + 0.9 * max(abs(v) - 0.8, 0.0));
+            f.vol = smoothstep(0.12, 0.95, abs(v)) * 0.75;
+            f.surf = smoothstep(0.02, 0.35, abs(v));
+        } else {
+            float e = max(energyTex.sample(s, uvw).r, 0.0) * P.energyGain;
+            float db = 10.0 * log10(max(e, 1e-8));
+            float t = clamp(1.0 + db / P.dbRange, 0.0, 1.0);
+            f.rgb = levelColor(t);
+            f.vol = smoothstep(0.90, 1.0, t) * 0.55;
+            f.surf = smoothstep(0.0, 0.10, t);
+        }
+        return f;
+    }
+
+    float occupancy(texture3d<float> matTex, sampler s, float3 uvw) { return matTex.sample(s, uvw).r; }
+
+    float3 occupancyNormal(texture3d<float> matTex, sampler s, float3 uvw, float3 texel) {
+        float dx = matTex.sample(s, uvw + float3(texel.x, 0, 0)).r - matTex.sample(s, uvw - float3(texel.x, 0, 0)).r;
+        float dy = matTex.sample(s, uvw + float3(0, texel.y, 0)).r - matTex.sample(s, uvw - float3(0, texel.y, 0)).r;
+        float dz = matTex.sample(s, uvw + float3(0, 0, texel.z)).r - matTex.sample(s, uvw - float3(0, 0, texel.z)).r;
+        float3 g = float3(dx, dy, dz);
+        float l = length(g);
+        return l > 1e-4 ? -g / l : float3(0, 0, 1);
+    }
+
+    float3 materialColor(int id) {
+        switch (id) {
+            case 1: return float3(0.30, 0.17, 0.08);     // wood
+            case 2: return float3(0.35, 0.55, 0.70);     // glass
+            case 3: return float3(0.07, 0.42, 0.40);     // acoustic panel / cloud
+            case 4: return float3(0.50, 0.40, 0.27);     // bass trap
+            case 5: return float3(0.42, 0.07, 0.11);     // curtain
+            case 6: return float3(0.17, 0.22, 0.38);     // sofa
+            default: return float3(0.4);
+        }
+    }
+
+    fragment float4 scene3d_fragment(VOut in [[stage_in]],
+                                     texture3d<float> fieldTex [[texture(0)]],
+                                     texture3d<float> energyTex [[texture(1)]],
+                                     texture3d<float> matTex [[texture(2)]],
+                                     constant Scene3DParams& P [[buffer(0)]]) {
+        constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
+        constexpr sampler nn(filter::nearest, address::clamp_to_edge, coord::normalized);
+        float2 pix = in.position.xy;
+        float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
+        float3 ro = P.camPos.xyz;
+        float3 rd = normalize(P.camFwd.xyz + P.camRight.xyz * (ndc.x * P.aspect * P.tanHalf) + P.camUp.xyz * (ndc.y * P.tanHalf));
+        float3 room = P.room.xyz;
+        float cell = P.room.w;
+        float3 texel = 1.0 / P.dims.xyz;
+        float3 keyDir = normalize(float3(0.30, -0.35, 0.89));    // towards the light
+
+        // Studio backdrop
+        float2 vc = in.uv - 0.5;
+        float3 bgCol = mix(float3(0.030, 0.036, 0.050), float3(0.006, 0.007, 0.012), clamp(dot(vc, vc) * 2.2, 0.0, 1.0));
+
+        float2 rr = boxRange(ro, rd, float3(0.0), room);
+        if (rr.y < max(rr.x, 0.0)) { return float4(bgCol, 1.0); }
+        float tIn = max(rr.x, 0.0), tOut = rr.y;
+
+        // ---- objects: speakers on stands and the listener ----
+        float tObj = 1e9; float3 objCol = float3(0.0); bool objHit = false;
+        float3 spk[2] = { P.s0.xyz, P.s1.xyz };
+        for (int i = 0; i < 2; i++) {
+            float t; float3 n;
+            float3 c = spk[i];
+            if (boxHit(ro, rd, c, float3(0.13, 0.11, 0.21), t, n) && t < tObj) {
+                tObj = t; objHit = true;
+                float3 p = ro + rd * t;
+                float3 base = float3(0.018, 0.019, 0.024);
+                if (n.x > 0.9) {
+                    float2 q = float2(p.y - c.y, p.z - c.z);
+                    float wf = length(q - float2(0.0, -0.075));
+                    float tw = length(q - float2(0.0, 0.13));
+                    if (wf < 0.092) { base = wf > 0.078 ? float3(0.16, 0.16, 0.18) : mix(float3(0.035), float3(0.075), smoothstep(0.0, 0.07, wf)); }
+                    if (tw < 0.03) { base = tw > 0.022 ? float3(0.20) : float3(0.55, 0.56, 0.60); }
+                }
+                float diff = max(dot(n, keyDir), 0.0);
+                float3 refl = reflect(-keyDir, n);
+                float spec = pow(max(dot(refl, -rd), 0.0), 36.0);
+                objCol = base * (0.45 + 0.9 * diff) + float3(0.5) * spec * 0.6 + float3(0.02, 0.05, 0.07) * (1.0 - n.z) ;
+            }
+            float zs = c.z - 0.21;
+            if (zs > 0.05 && boxHit(ro, rd, float3(c.x, c.y, zs * 0.5), float3(0.022, 0.022, zs * 0.5), t, n) && t < tObj) {
+                tObj = t; objHit = true;
+                objCol = float3(0.05, 0.055, 0.065) * (0.5 + 0.8 * max(dot(n, keyDir), 0.0));
+            }
+        }
+        {
+            float t; float3 n;
+            float3 c = P.lis.xyz;
+            if (sphereHit(ro, rd, c, 0.075, t, n) && t < tObj) {
+                tObj = t; objHit = true;
+                float rim = pow(1.0 - max(dot(n, -rd), 0.0), 2.0);
+                objCol = float3(1.10, 1.12, 1.18) * (0.55 + 0.45 * max(dot(n, keyDir), 0.0)) + float3(0.1, 0.5, 0.8) * rim * 0.7;
+            }
+            float zs = c.z - 0.075;
+            if (zs > 0.05 && boxHit(ro, rd, float3(c.x, c.y, zs * 0.5), float3(0.012, 0.012, zs * 0.5), t, n) && t < tObj) {
+                tObj = t; objHit = true;
+                objCol = float3(0.50, 0.52, 0.56) * (0.5 + 0.6 * max(dot(n, keyDir), 0.0));
+            }
+        }
+
+        // ---- room surface behind everything (the face the ray exits through) ----
+        float3 pe = ro + rd * tOut;
+        float dists[6] = { pe.x, room.x - pe.x, pe.y, room.y - pe.y, pe.z, room.z - pe.z };
+        int face = 0; float dmin = dists[0];
+        for (int k = 1; k < 6; k++) { if (dists[k] < dmin) { dmin = dists[k]; face = k; } }
+        float3 nIn = float3(0.0);
+        float2 sc = float2(0.0);
+        if (face == 0) { nIn = float3(1, 0, 0); sc = pe.yz; }
+        else if (face == 1) { nIn = float3(-1, 0, 0); sc = pe.yz; }
+        else if (face == 2) { nIn = float3(0, 1, 0); sc = pe.xz; }
+        else if (face == 3) { nIn = float3(0, -1, 0); sc = pe.xz; }
+        else if (face == 4) { nIn = float3(0, 0, 1); sc = pe.xy; }
+        else { nIn = float3(0, 0, -1); sc = pe.xy; }
+        float3 base;
+        if (face == 4) {
+            float plank = floor(pe.y / 0.14);
+            float shade = 0.85 + 0.30 * hash12(float2(plank, floor(pe.x / 1.2 + hash12(float2(plank, 3.0)) * 5.0)));
+            base = float3(0.145, 0.105, 0.075) * shade;
+            float seam = smoothstep(0.004, 0.0, abs(fract(pe.y / 0.14) - 0.5) - 0.49);
+            base *= 1.0 - 0.35 * seam;
+        } else if (face == 5) {
+            base = float3(0.13, 0.14, 0.17);
+        } else {
+            base = float3(0.20, 0.22, 0.27);
+        }
+        // grid lines every 0.5 m
+        {
+            float2 g = sc / 0.5;
+            float2 w = fwidth(g) * 1.2 + 1e-4;
+            float2 ln = 1.0 - smoothstep(float2(0.0), w, abs(fract(g - 0.5) - 0.5));
+            base += float3(0.10, 0.17, 0.25) * max(ln.x, ln.y) * 0.5;
+        }
+        // ambient occlusion: room edges, furniture and panels
+        float edge = 1e9;
+        float3 pa = pe;
+        float3 lim = room;
+        for (int a = 0; a < 3; a++) {
+            bool isFaceAxis = (face / 2) == a;
+            if (!isFaceAxis) { edge = min(edge, min(pa[a], lim[a] - pa[a])); }
+        }
+        float ao = 0.62 + 0.38 * smoothstep(0.0, 0.55, edge);
+        float3 ptex = (pe + nIn * 0.001) / room;
+        ao *= 1.0 - 0.55 * occupancy(matTex, lin, (pe + nIn * 0.12) / room);
+        ao *= 1.0 - 0.35 * occupancy(matTex, lin, (pe + nIn * 0.32) / room);
+        // soft shadow from furniture/absorbers towards the key light
+        float shadow = 1.0;
+        if (dot(nIn, keyDir) > 0.0) {
+            for (int k = 1; k <= 14; k++) {
+                float3 sp = pe + nIn * 0.03 + keyDir * (0.2 * float(k));
+                if (any(sp < float3(0.0)) || any(sp > room)) break;
+                if (occupancy(matTex, lin, sp / room) > 0.3) { shadow = 0.52; break; }
+            }
+        }
+        // contact shadows of speakers and listener on the floor
+        if (face == 4) {
+            for (int i = 0; i < 2; i++) { float d = length(pe.xy - spk[i].xy); ao *= 1.0 - 0.5 * exp(-(d * d) / 0.045); }
+            float dl = length(pe.xy - P.lis.xy); ao *= 1.0 - 0.35 * exp(-(dl * dl) / 0.03);
+        }
+        float diffuse = max(dot(nIn, keyDir), 0.0);
+        float3 surf = base * (0.30 + 0.85 * diffuse * shadow) * ao;
+        // paint the sound field onto the surface
+        {
+            float3 uvw = (pe + nIn * (cell * 0.75)) / room;
+            FieldSample f = fieldAt(fieldTex, energyTex, lin, uvw, P);
+            float k = P.surfaceMix * f.surf;
+            surf = mix(surf, f.rgb * (0.55 + 0.65 * diffuse * shadow + 0.2) * ao, k);
+        }
+
+        // ---- volume march ----
+        float tEnd = objHit ? min(tObj, tOut) : tOut;
+        float3 col = float3(0.0);
+        float T = 1.0;
+        bool solidHit = false;
+        bool wasSolid = false;
+        if (tEnd > tIn) {
+            int n = clamp(int(ceil((tEnd - tIn) / (0.75 * cell))), 24, P.maxSteps);
+            float stepLen = (tEnd - tIn) / float(n);
+            float jitter = hash12(pix + P.pad);
+            for (int i = 0; i < n; i++) {
+                float t = tIn + (float(i) + jitter) * stepLen;
+                float3 pos = ro + rd * t;
+                float3 uvw = pos / room;
+                float occ = matTex.sample(lin, uvw).r;
+                if (occ > 0.3) {
+                    // refine the surface position between the previous and the current sample
+                    float tLo = t - stepLen, tHi = t;
+                    for (int b = 0; b < 5; b++) {
+                        float tm = 0.5 * (tLo + tHi);
+                        if (matTex.sample(lin, (ro + rd * tm) / room).r > 0.3) { tHi = tm; } else { tLo = tm; }
+                    }
+                    uvw = (ro + rd * tHi) / room;
+                    float3 nrm = occupancyNormal(matTex, lin, uvw, texel * 1.6);
+                    int id = int(matTex.sample(nn, uvw).g * 255.0 + 0.5);
+                    if (id == 0) {   // the smoothed surface can sit just outside the obstacle voxels: look at the neighbours
+                        float3 offs[6] = { float3(texel.x,0,0), float3(-texel.x,0,0), float3(0,texel.y,0), float3(0,-texel.y,0), float3(0,0,texel.z), float3(0,0,-texel.z) };
+                        for (int q = 0; q < 6; q++) { id = max(id, int(matTex.sample(nn, uvw + offs[q]).g * 255.0 + 0.5)); }
+                    }
+                    float3 m = materialColor(id);
+                    float diff = max(dot(nrm, keyDir), 0.0);
+                    float3 refl = reflect(-keyDir, nrm);
+                    float spec = pow(max(dot(refl, -rd), 0.0), id == 2 ? 60.0 : 18.0) * (id == 2 ? 0.9 : (id == 1 ? 0.25 : 0.06));
+                    float fres = pow(1.0 - max(dot(nrm, -rd), 0.0), 3.0);
+                    float3 sc2 = m * (0.28 + 0.9 * diff) + float3(spec) + float3(0.12, 0.2, 0.3) * fres * (id == 2 ? 1.0 : 0.25);
+                    // Items on the cut-away near walls are ghosted so they never hide the room.
+                    float ghost = 1.0 - smoothstep(0.15, 0.9, tHi - tIn);
+                    if (ghost > 0.05 && !wasSolid) {
+                        float a = mix(id == 2 ? 0.78 : 1.0, 0.22, ghost);
+                        col += T * a * sc2;
+                        T *= (1.0 - a);
+                        wasSolid = true;
+                        continue;
+                    }
+                    if (wasSolid) { continue; }
+                    float a = (id == 2) ? 0.78 : 1.0;
+                    col += T * a * sc2;
+                    T *= (1.0 - a);
+                    if (T < 0.03) { solidHit = true; break; }
+                    continue;
+                }
+                wasSolid = false;
+                FieldSample f = fieldAt(fieldTex, energyTex, lin, uvw, P);
+                float a = 1.0 - exp(-f.vol * P.density * stepLen * 3.2);
+                col += T * a * f.rgb;
+                T *= (1.0 - a);
+                if (T < 0.02) break;
+            }
+        }
+        // what is behind the volume: object in front of the wall, or the wall itself
+        if (!solidHit && T > 0.02) {
+            float3 behind = objHit && tObj <= tOut ? objCol : surf;
+            col += T * behind;
+        }
+        // finishing: vignette, soft tone curve, dithering
+        col *= 1.0 - 0.28 * clamp(dot(vc, vc) * 1.6, 0.0, 1.0);
+        col = col / (1.0 + 0.12 * max(col - 1.0, 0.0));
+        col += (hash12(pix * 1.7) - 0.5) / 255.0;
+        return float4(max(col, 0.0), 1.0);
+    }
     """
 }
 
@@ -240,6 +557,7 @@ final class FDTDPipelines {
     let velocity: MTLComputePipelineState
     let pressure: MTLComputePipelineState
     let render: MTLRenderPipelineState
+    let render3D: MTLRenderPipelineState
 
     init(device: MTLDevice) throws {
         let library = try device.makeLibrary(source: AcousticWaveSimulationSource.source, options: nil)
@@ -250,7 +568,22 @@ final class FDTDPipelines {
         desc.fragmentFunction = library.makeFunction(name: "wave_fragment")
         desc.colorAttachments[0].pixelFormat = .rgba16Float
         render = try device.makeRenderPipelineState(descriptor: desc)
+        let d3 = MTLRenderPipelineDescriptor()
+        d3.vertexFunction = library.makeFunction(name: "wave_vertex")
+        d3.fragmentFunction = library.makeFunction(name: "scene3d_fragment")
+        d3.colorAttachments[0].pixelFormat = .rgba16Float
+        render3D = try device.makeRenderPipelineState(descriptor: d3)
     }
+}
+
+struct Scene3DParams {
+    var camPos = SIMD4<Float>(), camRight = SIMD4<Float>(), camUp = SIMD4<Float>(), camFwd = SIMD4<Float>()
+    var room = SIMD4<Float>()
+    var s0 = SIMD4<Float>(), s1 = SIMD4<Float>(), lis = SIMD4<Float>()
+    var dims = SIMD4<Float>()
+    var tanHalf: Float = 0.3, aspect: Float = 1, gain: Float = 1, energyGain: Float = 1
+    var mode: Int32 = 0, maxSteps: Int32 = 160, dbRange: Float = 40, density: Float = 1
+    var surfaceMix: Float = 0.85, viewW: Float = 1, viewH: Float = 1, pad: Float = 0
 }
 
 /// GPU buffers and stepping for one voxelised room.
@@ -339,7 +672,8 @@ public enum WaveExcitation: Equatable {
 }
 
 public enum WaveDisplayMode: Int { case live = 0, levelMap = 1 }
-public enum WaveSliceMode: Int { case top = 0, side = 1 }
+/// `.volume` is the 3-D perspective view; `.top` / `.side` are flat slices through the room.
+public enum WaveSliceMode: Int { case top = 0, side = 1, volume = 2 }
 
 enum SimSource {
     /// Ricker wavelet value at time t (centre frequency f0, delayed by 1.3/f0).
@@ -361,12 +695,13 @@ enum SimSource {
 }
 
 /// Live 3-D room acoustics on the GPU: staggered pressure/velocity FDTD with real wall admittance and
-/// porous absorbers, rendered as a horizontal or vertical slice through the room.
+/// porous absorbers, rendered either as a ray-marched 3-D scene or as a slice through the room.
 public final class WaveSimulationController: NSObject, MTKViewDelegate {
     public let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipelines: FDTDPipelines
     private var engine: FDTDEngine3D
+    private var fieldTex: MTLTexture!, energyTex: MTLTexture!, matTex: MTLTexture!
 
     public private(set) var grid: SimGrid3D
     public var scene: SimScene { didSet { sceneChanged(old: oldValue) } }
@@ -374,16 +709,23 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
     public var baseAlpha: Double { didSet { if abs(baseAlpha - oldValue) > 1e-4 { rebuild() } } }
     public var excitation: WaveExcitation = .pulses { didSet { if excitation != oldValue { resetField() } } }
     public var displayMode: WaveDisplayMode = .live
-    public var sliceMode: WaveSliceMode = .top
+    public var sliceMode: WaveSliceMode = .volume
     /// Slice position: fraction of room height (top view) or width (side view), 0...1.
     public var sliceFraction = 0.5
     public var isPaused = false
     public var stepsPerFrame = 80
     public var brightness: Float = 1
-    public var dbRange: Float = 40
+    public var dbRange: Float = 24
+    /// 3-D view: opacity of the sound-field volume, and how strongly the field paints the room surfaces.
+    public var volumeDensity: Float = 1
+    public var surfaceMix: Float = 0.78
+    /// Drawable resolution relative to points (capped by the screen's backing scale).
+    public var renderQuality: CGFloat = 1.5
+    public var camera: OrbitCamera
     private var autoGain: Float = 2, autoEnergyGain: Float = 4
     private var holdP: Float = 0, holdE: Float = 0
     private var frameCount = 0
+    private var lastViewSize = CGSize(width: 1, height: 1)
 
     /// Seconds of simulated time per second of wall-clock time at 60 fps.
     public var timeScale: Double { Double(stepsPerFrame) * 60 * grid.dt }
@@ -395,17 +737,41 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         guard let engine = FDTDEngine3D(device: device, pipelines: pipelines, grid: g) else { return nil }
         self.device = device; self.queue = queue; self.pipelines = pipelines
         self.scene = scene; self.baseAlpha = baseAlpha; self.grid = g; self.engine = engine
+        self.camera = .defaultCamera(room: scene.room)
         super.init()
+        makeVolumeTextures()
     }
 
     private func sceneChanged(old: SimScene) {
-        if old.items != scene.items || old.length != scene.length || old.width != scene.width || old.height != scene.height { rebuild() }
+        let resized = old.length != scene.length || old.width != scene.width || old.height != scene.height
+        if resized { camera = .defaultCamera(room: scene.room) }
+        if old.items != scene.items || resized { rebuild() }
     }
 
     private func rebuild() {
         grid = SimGrid3D(scene: scene, baseAlpha: baseAlpha)
         if let e = FDTDEngine3D(device: device, pipelines: pipelines, grid: grid) { engine = e }
+        makeVolumeTextures()
         resetGain()
+    }
+
+    private func makeVolumeTextures() {
+        let g = grid
+        func desc(_ f: MTLPixelFormat, _ storage: MTLStorageMode) -> MTLTextureDescriptor {
+            let d = MTLTextureDescriptor()
+            d.textureType = .type3D; d.pixelFormat = f
+            d.width = g.nx; d.height = g.ny; d.depth = g.nz
+            d.usage = .shaderRead; d.storageMode = storage
+            return d
+        }
+        fieldTex = device.makeTexture(descriptor: desc(.r32Float, .private))
+        energyTex = device.makeTexture(descriptor: desc(.r32Float, .private))
+        matTex = device.makeTexture(descriptor: desc(.rgba8Unorm, .shared))
+        let bytes = g.materialVolume()
+        bytes.withUnsafeBytes {
+            matTex.replace(region: MTLRegionMake3D(0, 0, 0, g.nx, g.ny, g.nz), mipmapLevel: 0, slice: 0,
+                           withBytes: $0.baseAddress!, bytesPerRow: g.nx * 4, bytesPerImage: g.nx * g.ny * 4)
+        }
     }
 
     public func resetField() {
@@ -415,12 +781,20 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
 
     private func resetGain() { autoGain = 20; autoEnergyGain = 20; holdP = 0; holdE = 0 }
 
-    // MARK: Geometry for the SwiftUI overlay (view = the slice plane, normalised 0...1, origin top-left)
+    public func resetCamera() { camera = .defaultCamera(room: scene.room) }
 
-    /// Aspect ratio (width/height) of the visible slice.
-    public var aspectRatio: Double { sliceMode == .top ? scene.length / scene.width : scene.length / scene.height }
+    // MARK: Geometry for the SwiftUI overlay
 
-    /// Room x/y (top view) or x/z (side view) → normalised view coordinates.
+    /// Aspect ratio (width/height) of the visible slice; the 3-D view fills its container.
+    public var aspectRatio: Double? {
+        switch sliceMode {
+        case .top: return scene.length / scene.width
+        case .side: return scene.length / scene.height
+        case .volume: return nil
+        }
+    }
+
+    /// Slice view: room x/y (top) or x/z (side) → normalised view coordinates.
     public func normalizedPoint(forRoom p: SIMD2<Double>) -> SIMD2<Double> {
         sliceMode == .top ? SIMD2(p.x / scene.length, p.y / scene.width) : SIMD2(p.x / scene.length, 1 - p.y / scene.height)
     }
@@ -432,6 +806,28 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
     /// Height (top view) or y position (side view) of the slice plane in metres.
     public var slicePosition: Double { sliceMode == .top ? sliceFraction * scene.height : sliceFraction * scene.width }
 
+    // 3-D camera helpers
+
+    public func project(_ p: SIMD3<Double>, viewSize: CGSize) -> CGPoint? {
+        guard viewSize.width > 1, viewSize.height > 1,
+              let n = camera.project(p, aspect: Double(viewSize.width / viewSize.height)) else { return nil }
+        return CGPoint(x: n.x * viewSize.width, y: n.y * viewSize.height)
+    }
+
+    private func viewRay(_ n: SIMD2<Double>, _ size: CGSize) -> (origin: SIMD3<Double>, direction: SIMD3<Double>) {
+        camera.ray(forNormalized: n, aspect: Double(max(size.width, 1) / max(size.height, 1)))
+    }
+
+    public func pick(normalized n: SIMD2<Double>, viewSize: CGSize) -> PickResult {
+        let r = viewRay(n, viewSize)
+        return RoomPicking.pick(origin: r.origin, direction: r.direction, scene: scene)
+    }
+
+    public func groundPoint(normalized n: SIMD2<Double>, viewSize: CGSize, height: Double) -> SIMD2<Double>? {
+        let r = viewRay(n, viewSize)
+        return RoomPicking.groundPoint(origin: r.origin, direction: r.direction, height: height)
+    }
+
     // MARK: MTKViewDelegate
 
     public func configure(_ view: MTKView) {
@@ -439,6 +835,7 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         view.delegate = self
         view.colorPixelFormat = .rgba16Float
         view.framebufferOnly = true
+        view.autoResizeDrawable = false
         view.preferredFramesPerSecond = 60
         view.clearColor = MTLClearColor(red: 0.003, green: 0.004, blue: 0.007, alpha: 1)
         if let layer = view.layer as? CAMetalLayer {
@@ -453,7 +850,57 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         scene.speakers.map { grid.cell(for: SIMD3($0.x, $0.y, scene.speakerHeight)) }
     }
 
+    private func scene3DParams(size: CGSize) -> Scene3DParams {
+        var P = Scene3DParams()
+        func v4(_ v: SIMD3<Double>, _ w: Double = 0) -> SIMD4<Float> { SIMD4(Float(v.x), Float(v.y), Float(v.z), Float(w)) }
+        let c = camera
+        P.camPos = v4(c.position); P.camRight = v4(c.right); P.camUp = v4(c.up); P.camFwd = v4(c.forward)
+        P.room = SIMD4(Float(scene.length), Float(scene.width), Float(scene.height), Float(grid.dx))
+        P.s0 = v4(SIMD3(scene.speakers[0].x, scene.speakers[0].y, scene.speakerHeight))
+        P.s1 = v4(SIMD3(scene.speakers[min(1, scene.speakers.count - 1)].x, scene.speakers[min(1, scene.speakers.count - 1)].y, scene.speakerHeight))
+        P.lis = v4(SIMD3(scene.listener.x, scene.listener.y, scene.listenerHeight))
+        P.dims = SIMD4(Float(grid.nx), Float(grid.ny), Float(grid.nz), 0)
+        P.tanHalf = Float(c.tanHalf)
+        P.aspect = Float(size.width / max(size.height, 1))
+        P.gain = autoGain * brightness
+        P.energyGain = autoEnergyGain * brightness
+        P.mode = Int32(displayMode.rawValue)
+        P.maxSteps = 170
+        P.dbRange = dbRange
+        P.density = volumeDensity
+        P.surfaceMix = surfaceMix
+        P.viewW = Float(size.width); P.viewH = Float(size.height)
+        P.pad = Float(frameCount % 8) * 0.37
+        return P
+    }
+
+    private func encodeVolumeUpload(into cmd: MTLCommandBuffer) {
+        guard let blit = cmd.makeBlitCommandEncoder() else { return }
+        let g = grid
+        let size = MTLSize(width: g.nx, height: g.ny, depth: g.nz)
+        for (buf, tex) in [(engine.p, fieldTex!), (engine.energy, energyTex!)] {
+            blit.copy(from: buf, sourceOffset: 0, sourceBytesPerRow: g.nx * 4, sourceBytesPerImage: g.nx * g.ny * 4,
+                      sourceSize: size, to: tex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        blit.endEncoding()
+    }
+
+    private func encodeScene3D(_ enc: MTLRenderCommandEncoder, size: CGSize) {
+        enc.setRenderPipelineState(pipelines.render3D)
+        var P = scene3DParams(size: size)
+        enc.setFragmentTexture(fieldTex, index: 0)
+        enc.setFragmentTexture(energyTex, index: 1)
+        enc.setFragmentTexture(matTex, index: 2)
+        enc.setFragmentBytes(&P, length: MemoryLayout<Scene3DParams>.stride, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
     public func draw(in view: MTKView) {
+        // Keep the drawable at a fixed multiple of the view size (render cost is per pixel).
+        let scale = min(view.window?.backingScaleFactor ?? 2, renderQuality)
+        let want = CGSize(width: max(view.bounds.width * scale, 16), height: max(view.bounds.height * scale, 16))
+        if abs(want.width - view.drawableSize.width) > 1 || abs(want.height - view.drawableSize.height) > 1 { view.drawableSize = want }
+        lastViewSize = view.bounds.size
         guard let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor,
               let cmd = queue.makeCommandBuffer() else { return }
         if !isPaused {
@@ -461,7 +908,13 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
             engine.encode(steps: stepsPerFrame, into: cmd, sources: sourceCells, probeCell: nil) { SimSource.amplitude(exc, step: $0, dt: dt) }
         }
         pass.colorAttachments[0].loadAction = .clear
-        if let enc = cmd.makeRenderCommandEncoder(descriptor: pass) {
+        if sliceMode == .volume {
+            encodeVolumeUpload(into: cmd)
+            if let enc = cmd.makeRenderCommandEncoder(descriptor: pass) {
+                encodeScene3D(enc, size: view.drawableSize)
+                enc.endEncoding()
+            }
+        } else if let enc = cmd.makeRenderCommandEncoder(descriptor: pass) {
             enc.setRenderPipelineState(pipelines.render)
             var d = DisplayParams()
             d.nx = Int32(grid.nx); d.ny = Int32(grid.ny); d.nz = Int32(grid.nz)
@@ -491,8 +944,49 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
         cmd.commit()
     }
 
+    /// Renders the 3-D view offscreen (after optionally running the simulation) and returns it as an image.
+    public func renderSnapshot(width: Int, height: Int, simulateSteps: Int = 0) -> CGImage? {
+        guard let cmd = queue.makeCommandBuffer() else { return nil }
+        if simulateSteps > 0 {
+            let exc = excitation, dt = grid.dt
+            engine.encode(steps: simulateSteps, into: cmd, sources: sourceCells, probeCell: nil) { SimSource.amplitude(exc, step: $0, dt: dt) }
+        }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        td.usage = [.renderTarget, .shaderRead]
+        td.storageMode = .shared
+        guard let target = device.makeTexture(descriptor: td) else { return nil }
+        // Auto-gain from the current field so snapshots are exposed sensibly without a display loop.
+        cmd.commit(); cmd.waitUntilCompleted()
+        updateAutoGain(exclude: sourceCells, synchronous: true)
+        guard let cmd2 = queue.makeCommandBuffer() else { return nil }
+        encodeVolumeUpload(into: cmd2)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        if let enc = cmd2.makeRenderCommandEncoder(descriptor: pass) {
+            encodeScene3D(enc, size: CGSize(width: width, height: height))
+            enc.endEncoding()
+        }
+        cmd2.commit(); cmd2.waitUntilCompleted()
+        var halves = [UInt16](repeating: 0, count: width * height * 4)
+        halves.withUnsafeMutableBytes { target.getBytes($0.baseAddress!, bytesPerRow: width * 8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0) }
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for i in 0..<(width * height) {
+            for c in 0..<3 {
+                let lin = Double(Float16(bitPattern: halves[i * 4 + c]))
+                let v = lin <= 0.0031308 ? 12.92 * lin : 1.055 * pow(lin, 1 / 2.4) - 0.055
+                bytes[i * 4 + c] = UInt8(max(0, min(255, (v * 255).rounded())))
+            }
+        }
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
     /// Keeps the colour scale sensible: peak-hold with slow release, ignoring the hot spots at the speakers.
-    private func updateAutoGain(exclude: [SIMD3<Int>]) {
+    private func updateAutoGain(exclude: [SIMD3<Int>], synchronous: Bool = false) {
         let g = grid
         let p = engine.p.contents().bindMemory(to: Float.self, capacity: g.cellCount)
         let e = engine.energy.contents().bindMemory(to: Float.self, capacity: g.cellCount)
@@ -507,15 +1001,17 @@ public final class WaveSimulationController: NSObject, MTKViewDelegate {
                 }
             }
         }
-        DispatchQueue.main.async { [weak self] in
+        let apply = { [weak self] in
             guard let self else { return }
             self.holdP = max(maxP, self.holdP * 0.97)
             self.holdE = max(maxE, self.holdE * 0.97)
             let tp = min(max(0.9 / self.holdP, 1e-4), 1e5)
             let te = min(max(1 / self.holdE, 1e-4), 1e12)
+            if synchronous { self.autoGain = tp; self.autoEnergyGain = te; return }
             self.autoGain = tp < self.autoGain ? tp : min(tp, self.autoGain * 1.6)
             self.autoEnergyGain = te < self.autoEnergyGain ? te : min(te, self.autoEnergyGain * 1.6)
         }
+        if synchronous { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
     // MARK: Offline simulation of the response at the listener

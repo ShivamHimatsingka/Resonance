@@ -175,7 +175,7 @@ public struct SimScene: Equatable {
 
     /// Builds an item snapped to the nearest wall (panels, curtains, windows), a corner (bass traps),
     /// the ceiling (clouds) or placed freely (furniture), at a sensible height.
-    public func makeItem(_ kind: SimItemKind, near p: SIMD2<Double>, thickness: Double? = nil) -> SimItem {
+    public func makeItem(_ kind: SimItemKind, near p: SIMD2<Double>, thickness: Double? = nil, centerZ: Double? = nil) -> SimItem {
         let t = thickness ?? kind.defaultThickness, l = kind.defaultLength
         let h = height
         switch kind {
@@ -191,7 +191,11 @@ public struct SimScene: Equatable {
             let leg = thickness ?? kind.defaultLength
             return SimItem(kind: kind, center: SIMD2(cx, cy), size: SIMD2(leg, leg), z0: 0, z1: h)
         default:
-            let (z0, z1): (Double, Double) = kind == .curtain ? (0.1, max(h - 0.2, 0.5)) : (min(0.8, h - 0.5), min(2.0, h))
+            var (z0, z1): (Double, Double) = kind == .curtain ? (0.1, max(h - 0.2, 0.5)) : (min(0.8, h - 0.5), min(2.0, h))
+            if let cz = centerZ, kind != .curtain {
+                let span = min(1.2, h)
+                z0 = min(max(cz - span / 2, 0), h - span); z1 = z0 + span
+            }
             let dLeft = p.x, dRight = length - p.x, dBottom = p.y, dTop = width - p.y
             let m = min(dLeft, dRight, dBottom, dTop)
             if m == dLeft { return SimItem(kind: kind, center: SIMD2(t / 2, min(max(p.y, l / 2), width - l / 2)), size: SIMD2(t, l), z0: z0, z1: z1) }

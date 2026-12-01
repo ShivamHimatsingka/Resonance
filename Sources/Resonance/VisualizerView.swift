@@ -67,9 +67,18 @@ struct VisualizerSidePanel: View {
                         toolButton(.moveSpeakers, "Speakers", "hifispeaker.2")
                         toolButton(.moveListener, "Listener", "laptopcomputer")
                     }
-                    Text("Drag in the room. In the side view you also set their height.").font(.caption2).foregroundStyle(.secondary)
+                    HStack {
+                        Text("Speaker height").font(.caption)
+                        Slider(value: $model.scene.speakerHeight, in: 0.3...max(0.6, model.scene.height - 0.2)).accessibilityLabel("Speaker height")
+                        Text(model.formatLength(model.scene.speakerHeight)).font(.caption.monospacedDigit()).frame(width: 52, alignment: .trailing)
+                    }
+                    HStack {
+                        Text("Listener height").font(.caption)
+                        Slider(value: $model.scene.listenerHeight, in: 0.3...max(0.6, model.scene.height - 0.2)).accessibilityLabel("Listener ear height")
+                        Text(model.formatLength(model.scene.listenerHeight)).font(.caption.monospacedDigit()).frame(width: 52, alignment: .trailing)
+                    }
                 }
-                GroupBox("3 · Add materials: pick one, then click the room (top view)") {
+                GroupBox("3 · Add materials: pick one, then click a wall, the floor or the ceiling") {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(materials) { t in materialRow(t) }
                         if model.tool == .panel {
@@ -87,7 +96,7 @@ struct VisualizerSidePanel: View {
                             .accessibilityLabel("Bass trap size")
                         }
                         if model.sliceMode == .side {
-                            Text("Switch to Top view to place materials.").font(.caption2).foregroundStyle(Color.amber)
+                            Text("Switch to 3D or Top view to place materials.").font(.caption2).foregroundStyle(Color.amber)
                         }
                         HStack {
                             Button("Undo Last", systemImage: "arrow.uturn.backward") { undo?.undo() }.controlSize(.small).disabled(undo?.canUndo != true)
@@ -112,18 +121,33 @@ struct VisualizerSidePanel: View {
     private var viewBox: some View {
         GroupBox("1 · View") {
             VStack(alignment: .leading, spacing: 8) {
-                Picker("Slice", selection: $model.sliceMode) {
-                    Text("Top (floor plan)").tag(WaveSliceMode.top)
-                    Text("Side (cross-section)").tag(WaveSliceMode.side)
+                Picker("View", selection: $model.sliceMode) {
+                    Text("3D").tag(WaveSliceMode.volume)
+                    Text("Top").tag(WaveSliceMode.top)
+                    Text("Side").tag(WaveSliceMode.side)
                 }
                 .pickerStyle(.segmented)
-                .accessibilityLabel("Slice orientation")
-                HStack {
-                    Text(model.sliceMode == .top ? "Height" : "Position").font(.caption)
-                    Slider(value: $model.sliceFraction, in: 0.02...0.98)
-                        .accessibilityLabel(model.sliceMode == .top ? "Slice height" : "Slice position")
-                    Text(model.formatLength(model.sliceMode == .top ? model.sliceFraction * model.scene.height : model.sliceFraction * model.scene.width))
-                        .font(.caption.monospacedDigit()).frame(width: 56, alignment: .trailing)
+                .accessibilityLabel("View type")
+                if model.sliceMode == .volume {
+                    Text("Drag to orbit · scroll or pinch to zoom · double-click to reset · drag a speaker or the listener to move it.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    HStack {
+                        Text("Field opacity").font(.caption)
+                        Slider(value: $model.volumeDensity, in: 0...2.5).accessibilityLabel("Sound field opacity")
+                    }
+                    HStack {
+                        Toggle("Paint sound on walls & floor", isOn: $model.paintSurfaces).toggleStyle(.checkbox).font(.caption)
+                        Spacer()
+                        Button("Reset Camera", systemImage: "arrow.counterclockwise") { model.sim?.resetCamera() }.controlSize(.small)
+                    }
+                } else {
+                    HStack {
+                        Text(model.sliceMode == .top ? "Height" : "Position").font(.caption)
+                        Slider(value: $model.sliceFraction, in: 0.02...0.98)
+                            .accessibilityLabel(model.sliceMode == .top ? "Slice height" : "Slice position")
+                        Text(model.formatLength(model.sliceMode == .top ? model.sliceFraction * model.scene.height : model.sliceFraction * model.scene.width))
+                            .font(.caption.monospacedDigit()).frame(width: 56, alignment: .trailing)
+                    }
                 }
                 Picker("Show", selection: $model.displayMode) {
                     Text("Waves").tag(WaveDisplayMode.live)
@@ -131,7 +155,7 @@ struct VisualizerSidePanel: View {
                 }
                 .pickerStyle(.segmented)
                 .accessibilityLabel("Display mode")
-                Text("Sound level + a steady tone shows where bass piles up (red) or cancels (dark) in the room. Pick a tone from the menu above the room.")
+                Text("Sound level + a steady tone shows where bass piles up (red) or cancels (dark). Pick a tone from the menu above the room.")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }

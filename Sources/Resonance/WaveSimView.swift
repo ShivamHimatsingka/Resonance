@@ -3,18 +3,87 @@ import MetalKit
 import simd
 import ResonanceKit
 
+/// MTKView with orbit / zoom / pick interaction for the 3-D room view.
+final class OrbitMTKView: MTKView {
+    var interactive = false
+    var onDown: ((SIMD2<Double>, CGSize) -> Bool)?
+    var onObjectDrag: ((SIMD2<Double>, CGSize) -> Void)?
+    var onOrbit: ((Double, Double) -> Void)?
+    var onClick: ((SIMD2<Double>, CGSize) -> Void)?
+    var onUp: (() -> Void)?
+    var onZoom: ((Double) -> Void)?
+    var onReset: (() -> Void)?
+
+    private var downPoint: CGPoint = .zero
+    private var movedFar = false
+    private var draggingObject = false
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func normalized(_ e: NSEvent) -> SIMD2<Double> {
+        let p = convert(e.locationInWindow, from: nil)
+        return SIMD2(Double(p.x / max(bounds.width, 1)), Double(1 - p.y / max(bounds.height, 1)))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard interactive else { return super.mouseDown(with: event) }
+        if event.clickCount == 2 { onReset?(); return }
+        downPoint = convert(event.locationInWindow, from: nil)
+        movedFar = false
+        draggingObject = onDown?(normalized(event), bounds.size) ?? false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard interactive else { return super.mouseDragged(with: event) }
+        let p = convert(event.locationInWindow, from: nil)
+        if hypot(p.x - downPoint.x, p.y - downPoint.y) > 4 { movedFar = true }
+        if draggingObject { onObjectDrag?(normalized(event), bounds.size) }
+        else { onOrbit?(Double(event.deltaX), Double(event.deltaY)) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard interactive else { return super.mouseUp(with: event) }
+        if draggingObject { onUp?() }
+        else if !movedFar { onClick?(normalized(event), bounds.size) }
+        draggingObject = false
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard interactive else { return super.scrollWheel(with: event) }
+        onZoom?(exp(-Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.004 : 0.04)))
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard interactive else { return super.magnify(with: event) }
+        onZoom?(1 - Double(event.magnification))
+    }
+}
+
 struct MetalWaveView: NSViewRepresentable {
     let controller: WaveSimulationController
+    let model: AppModel
     var reduceMotion: Bool
+    var interactive: Bool
+    var undo: UndoManager?
 
-    func makeNSView(context: Context) -> MTKView {
-        let view = MTKView()
+    func makeNSView(context: Context) -> OrbitMTKView {
+        let view = OrbitMTKView()
         controller.configure(view)
         return view
     }
 
-    func updateNSView(_ view: MTKView, context: Context) {
+    func updateNSView(_ view: OrbitMTKView, context: Context) {
         view.preferredFramesPerSecond = reduceMotion ? 12 : 60
+        view.interactive = interactive
+        let m = model, c = controller, u = undo
+        view.onDown = { n, size in MainActor.assumeIsolated { m.volumeMouseDown(n, size: size) } }
+        view.onObjectDrag = { n, size in MainActor.assumeIsolated { m.volumeObjectDrag(n, size: size) } }
+        view.onUp = { MainActor.assumeIsolated { m.volumeMouseUp() } }
+        view.onClick = { n, size in MainActor.assumeIsolated { m.volumeClick(n, size: size, undo: u) } }
+        view.onOrbit = { dx, dy in c.camera.orbit(dx: dx, dy: dy) }
+        view.onZoom = { f in c.camera.zoom(factor: f, room: c.scene.room) }
+        view.onReset = { c.resetCamera() }
     }
 }
 
@@ -34,20 +103,27 @@ struct WaveSimView: View {
                 controlBar(sim)
                 GeometryReader { geo in
                     ZStack {
-                        MetalWaveView(controller: sim, reduceMotion: reduceMotion)
-                        Canvas { ctx, size in drawOverlay(ctx, size, sim) }
+                        MetalWaveView(controller: sim, model: model, reduceMotion: reduceMotion, interactive: model.sliceMode == .volume, undo: undo)
+                        if model.sliceMode == .volume {
+                            TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
+                                Canvas { ctx, size in draw3DOverlay(ctx, size, sim) }
+                            }
                             .allowsHitTesting(false)
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .gesture(drag(sim, size: geo.size))
+                        } else {
+                            Canvas { ctx, size in drawOverlay(ctx, size, sim) }
+                                .allowsHitTesting(false)
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .gesture(drag(sim, size: geo.size))
+                        }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.08)))
                 }
-                .aspectRatio(model.sliceMode == .top ? model.scene.length / model.scene.width : model.scene.length / model.scene.height, contentMode: .fit)
+                .aspectRatio(model.sliceMode == .volume ? nil : (model.sliceMode == .top ? model.scene.length / model.scene.width : model.scene.length / model.scene.height), contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Room acoustic simulation, \(model.sliceMode == .top ? "top-down" : "side") slice")
+                .accessibilityLabel("Room acoustic simulation, \(model.sliceMode == .volume ? "3D view" : (model.sliceMode == .top ? "top-down slice" : "side slice"))")
                 .accessibilityValue(accessibilitySummary)
                 .accessibilityAddTraits(.allowsDirectInteraction)
                 legend(sim)
@@ -104,7 +180,7 @@ struct WaveSimView: View {
         VStack(alignment: .leading, spacing: 4) {
             if model.displayMode == .levelMap {
                 HStack(spacing: 8) {
-                    Text("quiet (−40 dB)").font(.caption2).foregroundStyle(.secondary)
+                    Text("quiet (−24 dB)").font(.caption2).foregroundStyle(.secondary)
                     LinearGradient(colors: [Color.obsidian, Color(red: 0.1, green: 0.25, blue: 0.95), Color.electricCyan, Color.amber, Color.crimson],
                                    startPoint: .leading, endPoint: .trailing)
                         .frame(height: 8).clipShape(Capsule())
@@ -180,6 +256,58 @@ struct WaveSimView: View {
 
     private func roomPoint(_ p: CGPoint, _ size: CGSize, _ sim: WaveSimulationController) -> SIMD2<Double> {
         sim.roomPoint(forNormalized: SIMD2(Double(p.x / max(size.width, 1)), Double(p.y / max(size.height, 1))))
+    }
+
+    // MARK: 3-D overlay
+
+    private func draw3DOverlay(_ ctx: GraphicsContext, _ size: CGSize, _ sim: WaveSimulationController) {
+        let sc = model.scene
+        let L = sc.length, W = sc.width, H = sc.height
+        func P(_ x: Double, _ y: Double, _ z: Double) -> CGPoint? { sim.project(SIMD3(x, y, z), viewSize: size) }
+        let corners: [(Double, Double, Double)] = [(0, 0, 0), (L, 0, 0), (L, W, 0), (0, W, 0), (0, 0, H), (L, 0, H), (L, W, H), (0, W, H)]
+        let edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        var path = Path()
+        for (a, b) in edges {
+            if let pa = P(corners[a].0, corners[a].1, corners[a].2), let pb = P(corners[b].0, corners[b].1, corners[b].2) {
+                path.move(to: pa); path.addLine(to: pb)
+            }
+        }
+        ctx.stroke(path, with: .color(.white.opacity(0.38)), lineWidth: 1)
+        // dimension labels
+        func label(_ text: String, _ a: (Double, Double, Double), _ b: (Double, Double, Double)) {
+            if let p = P((a.0 + b.0) / 2, (a.1 + b.1) / 2, (a.2 + b.2) / 2) {
+                ctx.draw(Text(text).font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.8)), at: CGPoint(x: p.x, y: p.y + 10))
+            }
+        }
+        label(model.formatLength(L), (0, 0, 0), (L, 0, 0))
+        label(model.formatLength(W), (L, 0, 0), (L, W, 0))
+        label(model.formatLength(H), (0, 0, 0), (0, 0, H))
+        if let p = P(0, W / 2, H) { ctx.draw(Text("FRONT WALL").font(.system(size: 9, weight: .semibold)).foregroundStyle(Color.electricCyan.opacity(0.9)), at: CGPoint(x: p.x, y: p.y - 10)) }
+        // speakers and listener
+        for i in sc.speakers.indices {
+            if let p = P(sc.speakers[i].x, sc.speakers[i].y, sc.speakerHeight + 0.38) {
+                ctx.draw(Text(i == 0 ? "L" : "R").font(.system(size: 11, weight: .bold)).foregroundStyle(Color.electricCyan), at: p)
+            }
+        }
+        if let lp = P(sc.listener.x, sc.listener.y, sc.listenerHeight + 0.2) {
+            ctx.draw(Text("YOU / MAC").font(.system(size: 9, weight: .bold)).foregroundStyle(.white), at: lp)
+        }
+        // direct paths
+        for s in sc.speakers {
+            if let a = P(s.x, s.y, sc.speakerHeight), let b = P(sc.listener.x, sc.listener.y, sc.listenerHeight) {
+                var d = Path(); d.move(to: a); d.addLine(to: b)
+                ctx.stroke(d, with: .color(Color.electricCyan.opacity(0.5)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            }
+        }
+        // material names
+        for item in sc.items {
+            if let p = P(item.center.x, item.center.y, (item.z0 + item.z1) / 2) {
+                ctx.draw(Text(item.kind.title).font(.system(size: 8, weight: .medium)).foregroundStyle(.white.opacity(0.75)), at: p)
+            }
+        }
+        if let f = model.excitedMode {
+            ctx.draw(Text(String(format: "%.0f Hz tone", f)).font(.caption2).foregroundStyle(.white.opacity(0.8)), at: CGPoint(x: size.width / 2, y: size.height - 12))
+        }
     }
 
     // MARK: Overlay

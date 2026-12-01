@@ -144,7 +144,10 @@ final class AppModel: ObservableObject {
             scheduleSimResponse()
         }
     }
-    @Published var sliceMode: WaveSliceMode = .top { didSet { sim?.sliceMode = sliceMode } }
+    @Published var sliceMode: WaveSliceMode = .volume { didSet { sim?.sliceMode = sliceMode } }
+    @Published var volumeDensity = 1.0 { didSet { sim?.volumeDensity = Float(volumeDensity) } }
+    @Published var paintSurfaces = true { didSet { sim?.surfaceMix = paintSurfaces ? 0.78 : 0 } }
+    private var drag3D: PickResult?
     @Published var sliceFraction = 0.5 { didSet { sim?.sliceFraction = sliceFraction } }
     @Published var displayMode: WaveDisplayMode = .live { didSet { sim?.displayMode = displayMode } }
     @Published var simCurrent: FrequencyResponse?
@@ -546,8 +549,8 @@ final class AppModel: ObservableObject {
         clearMeasurements()
     }
 
-    func place(_ kind: SimItemKind, near p: SIMD2<Double>, undo: UndoManager?) {
-        let item = scene.makeItem(kind, near: p, thickness: kind == .acousticPanel ? materialThickness : (kind == .bassTrap ? trapLeg : nil))
+    func place(_ kind: SimItemKind, near p: SIMD2<Double>, centerZ: Double? = nil, undo: UndoManager?) {
+        let item = scene.makeItem(kind, near: p, thickness: kind == .acousticPanel ? materialThickness : (kind == .bassTrap ? trapLeg : nil), centerZ: centerZ)
         addItems([item], undo: undo)
     }
 
@@ -558,6 +561,42 @@ final class AppModel: ObservableObject {
             target.scene.items.removeAll { ids.contains($0.id) }
         }
         undo?.setActionName("Add Treatment")
+    }
+
+    // MARK: 3-D view interaction
+
+    /// Mouse down in the 3-D view: returns true when a speaker or the listener was grabbed.
+    func volumeMouseDown(_ n: SIMD2<Double>, size: CGSize) -> Bool {
+        guard let sim else { return false }
+        let r = sim.pick(normalized: n, viewSize: size)
+        switch r {
+        case .speaker, .listener: drag3D = r; return true
+        default: drag3D = nil; return false
+        }
+    }
+
+    func volumeObjectDrag(_ n: SIMD2<Double>, size: CGSize) {
+        guard let sim, let target = drag3D else { return }
+        switch target {
+        case .speaker(let i):
+            if let g = sim.groundPoint(normalized: n, viewSize: size, height: scene.speakerHeight) { scene.speakers[i] = scene.clamped(g) }
+        case .listener:
+            if let g = sim.groundPoint(normalized: n, viewSize: size, height: scene.listenerHeight) { scene.listener = scene.clamped(g) }
+        default: break
+        }
+    }
+
+    func volumeMouseUp() {
+        if drag3D != nil { sim?.resetField() }
+        drag3D = nil
+    }
+
+    /// A click (no drag) on a wall, the floor or the ceiling places the selected material there.
+    func volumeClick(_ n: SIMD2<Double>, size: CGSize, undo: UndoManager?) {
+        guard let sim, let kind = tool.itemKind else { return }
+        if case .surface(let point, _) = sim.pick(normalized: n, viewSize: size) {
+            place(kind, near: SIMD2(point.x, point.y), centerZ: point.z, undo: undo)
+        }
     }
 
     func clearTreatments(undo: UndoManager?) {
